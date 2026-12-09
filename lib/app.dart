@@ -47,7 +47,7 @@ class _InklusAppState extends State<InklusApp> {
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: ThemeModeController.mode,
       builder: (context, themeMode, _) => MaterialApp(
-      title: 'Inklus',
+      title: 'Inklus-kataza',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),

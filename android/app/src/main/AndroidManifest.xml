@@ -3,7 +3,7 @@
     <!-- Grabación de audio sincronizada con la escritura (solo local). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <application
-        android:label="Inklus"
+        android:label="Inklus-kataza"
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
         android:name="${applicationName}"
