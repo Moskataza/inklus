@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 
@@ -14,8 +15,9 @@ import '../l10n/l10n.dart';
 import '../models/id.dart';
 import '../models/note.dart';
 import '../models/notebook.dart';
-import 'inklus_format.dart';
 import 'backup_crypto.dart';
+import 'desktop_oauth.dart';
+import 'inklus_format.dart';
 import 'notebooklm_mirror.dart';
 import 'storage_service.dart';
 
@@ -105,9 +107,35 @@ class DriveSyncService extends ChangeNotifier {
   static const defaultServerClientId =
       '895214163532-kbqh115nrc5417lbs3b1sqmsguqqeje4.apps.googleusercontent.com';
   static const _prefServerClientId = 'drive_oauth_server_client_id';
+  static const _prefDesktopClientId = 'drive_desktop_oauth_client_id';
+  static const _prefDesktopClientSecret = 'drive_desktop_oauth_client_secret';
+  static const _prefDesktopSession = 'drive_desktop_oauth_session';
+
+  static const _buildDesktopClientId =
+      String.fromEnvironment('GOOGLE_DESKTOP_CLIENT_ID');
+  static const _buildDesktopClientSecret =
+      String.fromEnvironment('GOOGLE_DESKTOP_CLIENT_SECRET');
 
   String? _customServerClientId;
+  String? _customDesktopClientId;
+  String? _customDesktopClientSecret;
   bool _oauthLoaded = false;
+
+  @visibleForTesting
+  bool? desktopOAuthOverride;
+
+  @visibleForTesting
+  DesktopOAuthClient? desktopOAuthClient;
+
+  DesktopOAuthClient get _desktopClient =>
+      desktopOAuthClient ??= DesktopOAuthClient();
+
+  /// True on desktop platforms (Windows / Linux) where `google_sign_in` has no
+  /// native implementation and loopback OAuth 2.0 + PKCE is used instead.
+  bool get usesDesktopOAuth =>
+      desktopOAuthOverride ??
+      (defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.linux);
 
   /// Client ID OAuth web personalizado guardado por el usuario, o `null` si
   /// se usa el valor por defecto.
@@ -119,17 +147,79 @@ class DriveSyncService extends ChangeNotifier {
           ? _customServerClientId!
           : defaultServerClientId;
 
+  String? get customDesktopClientId => _customDesktopClientId;
+  String? get customDesktopClientSecret => _customDesktopClientSecret;
+
+  String get effectiveDesktopClientId =>
+      (_customDesktopClientId != null && _customDesktopClientId!.isNotEmpty)
+          ? _customDesktopClientId!
+          : _buildDesktopClientId;
+
+  String get effectiveDesktopClientSecret =>
+      (_customDesktopClientSecret != null &&
+              _customDesktopClientSecret!.isNotEmpty)
+          ? _customDesktopClientSecret!
+          : _buildDesktopClientSecret;
+
+  bool get hasDesktopOAuthConfig =>
+      effectiveDesktopClientId.isNotEmpty &&
+      effectiveDesktopClientSecret.isNotEmpty;
+
   Future<String?> loadCustomServerClientId() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final saved = prefs.getString(_prefServerClientId)?.trim();
       _customServerClientId = (saved == null || saved.isEmpty) ? null : saved;
+      final savedDesktopId = prefs.getString(_prefDesktopClientId)?.trim();
+      _customDesktopClientId =
+          (savedDesktopId == null || savedDesktopId.isEmpty)
+              ? null
+              : savedDesktopId;
+      final savedDesktopSecret =
+          prefs.getString(_prefDesktopClientSecret)?.trim();
+      _customDesktopClientSecret =
+          (savedDesktopSecret == null || savedDesktopSecret.isEmpty)
+              ? null
+              : savedDesktopSecret;
     } catch (e) {
       debugPrint('DriveSyncService.loadCustomServerClientId: $e');
     }
     _oauthLoaded = true;
     notifyListeners();
     return _customServerClientId;
+  }
+
+  /// Saves (or clears when null/empty) the Google Desktop OAuth credentials
+  /// used on Windows and Linux.
+  Future<void> setDesktopOAuthCredentials({
+    required String? clientId,
+    required String? clientSecret,
+  }) async {
+    final normId = clientId?.trim();
+    final normSecret = clientSecret?.trim();
+    final nextId = (normId == null || normId.isEmpty) ? null : normId;
+    final nextSecret =
+        (normSecret == null || normSecret.isEmpty) ? null : normSecret;
+    final prefs = await SharedPreferences.getInstance();
+    if (nextId == null) {
+      await prefs.remove(_prefDesktopClientId);
+    } else {
+      await prefs.setString(_prefDesktopClientId, nextId);
+    }
+    if (nextSecret == null) {
+      await prefs.remove(_prefDesktopClientSecret);
+    } else {
+      await prefs.setString(_prefDesktopClientSecret, nextSecret);
+    }
+    _customDesktopClientId = nextId;
+    _customDesktopClientSecret = nextSecret;
+    _oauthLoaded = true;
+    if (_desktopSession != null) {
+      _desktopSession = null;
+      await prefs.remove(_prefDesktopSession);
+    }
+    _restoreAttempted = false;
+    notifyListeners();
   }
 
   /// Guarda (o borra si es null/vacío) un Web OAuth Client ID personalizado
@@ -158,6 +248,7 @@ class DriveSyncService extends ChangeNotifier {
   }
 
   GoogleSignInAccount? _account;
+  DesktopOAuthSession? _desktopSession;
   bool _restoreAttempted = false;
 
   /// google_sign_in 7 exige `initialize()` **una sola vez** y esperar a que
@@ -182,8 +273,10 @@ class DriveSyncService extends ChangeNotifier {
   /// Callback notificado cuando termina un backup/restore (para toast).
   void Function(SyncNotice notice)? onSyncComplete;
 
-  bool get isSignedIn => _account != null;
-  String? get email => _account?.email;
+  bool get isSignedIn =>
+      usesDesktopOAuth ? _desktopSession != null : _account != null;
+  String? get email =>
+      usesDesktopOAuth ? _desktopSession?.email : _account?.email;
 
   /// La integración con Drive no requiere configuración previa (los clientes
   /// OAuth viajan en el APK). Se conserva la propiedad para no tocar la UI.
@@ -197,13 +290,58 @@ class DriveSyncService extends ChangeNotifier {
   // Sesión
   // -------------------------------------------------------------------------
 
-  /// Restaura la sesión previa sin interacción (One Tap en Android) o
-  /// devuelve null si no hay sesión. Se llama al arrancar la app.
+  Future<void> _saveDesktopSession(DesktopOAuthSession? session) async {
+    _desktopSession = session;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (session == null) {
+        await prefs.remove(_prefDesktopSession);
+      } else {
+        await prefs.setString(_prefDesktopSession, jsonEncode(session.toJson()));
+      }
+    } catch (e) {
+      debugPrint('DriveSyncService._saveDesktopSession: $e');
+    }
+  }
+
+  /// Restaura la sesión previa sin interacción (One Tap en Android o sesión
+  /// OAuth persistida en escritorio) o devuelve sin sesión.
   Future<void> restoreSession() async {
-    if (_account != null || _restoreAttempted) return;
+    if (isSignedIn || _restoreAttempted) return;
     _restoreAttempted = true;
-    // Google Sign-In no está soportado en Linux desktop.
-    if (defaultTargetPlatform == TargetPlatform.linux) return;
+    if (usesDesktopOAuth) {
+      if (!_oauthLoaded) {
+        await loadCustomServerClientId();
+      }
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final saved = DesktopOAuthSession.tryFromJson(
+          prefs.getString(_prefDesktopSession),
+        );
+        if (saved == null) return;
+        if (!saved.isExpired) {
+          _desktopSession = saved;
+          notifyListeners();
+          return;
+        }
+        if (hasDesktopOAuthConfig && saved.refreshToken != null) {
+          final refreshed = await _desktopClient.refresh(
+            session: saved,
+            clientId: effectiveDesktopClientId,
+            clientSecret: effectiveDesktopClientSecret,
+          );
+          if (refreshed != null) {
+            await _saveDesktopSession(refreshed);
+            notifyListeners();
+            return;
+          }
+        }
+        await _saveDesktopSession(null);
+      } catch (e) {
+        debugPrint('DriveSyncService.restoreSession(desktop): $e');
+      }
+      return;
+    }
     try {
       await _ensureInitialized();
       final future = GoogleSignIn.instance.attemptLightweightAuthentication();
@@ -225,8 +363,39 @@ class DriveSyncService extends ChangeNotifier {
 
   /// Inicia sesión interactiva. Devuelve false si el usuario canceló.
   Future<bool> signIn() async {
-    GoogleSignInAccount account;
     lastSignInIssue = null;
+    if (usesDesktopOAuth) {
+      if (!_oauthLoaded) {
+        await loadCustomServerClientId();
+      }
+      if (!hasDesktopOAuthConfig) {
+        throw const GoogleConfigException(
+          'Missing Google Desktop OAuth Client ID or Client Secret.',
+        );
+      }
+      try {
+        final session = await _desktopClient.authorize(
+          clientId: effectiveDesktopClientId,
+          clientSecret: effectiveDesktopClientSecret,
+          scopes: const [_driveScope],
+        );
+        if (session == null) {
+          lastSignInIssue = 'canceled';
+          return false;
+        }
+        await _saveDesktopSession(session);
+        notifyListeners();
+        return true;
+      } on DesktopOAuthException catch (e) {
+        if (e.isConfigError) {
+          throw GoogleConfigException(e.message);
+        }
+        lastSignInIssue = e.message;
+        debugPrint('DriveSyncService.signIn(desktop): $lastSignInIssue');
+        return false;
+      }
+    }
+    GoogleSignInAccount account;
     try {
       await _ensureInitialized();
       account = await GoogleSignIn.instance.authenticate(
@@ -254,6 +423,12 @@ class DriveSyncService extends ChangeNotifier {
 
   /// Cierra sesión y limpia el estado.
   Future<void> signOut() async {
+    if (usesDesktopOAuth) {
+      await _saveDesktopSession(null);
+      _syncStatus.clear();
+      notifyListeners();
+      return;
+    }
     await _ensureInitialized();
     await GoogleSignIn.instance.signOut();
     _account = null;
@@ -270,6 +445,20 @@ class DriveSyncService extends ChangeNotifier {
   /// Token de acceso silencioso para Drive si ya está autorizado; null si
   /// haría falta mostrar consentimiento.
   Future<String?> _silentToken() async {
+    if (usesDesktopOAuth) {
+      final session = _desktopSession;
+      if (session == null) return null;
+      if (!session.isExpired) return session.accessToken;
+      if (!hasDesktopOAuthConfig || session.refreshToken == null) return null;
+      final refreshed = await _desktopClient.refresh(
+        session: session,
+        clientId: effectiveDesktopClientId,
+        clientSecret: effectiveDesktopClientSecret,
+      );
+      if (refreshed == null) return null;
+      await _saveDesktopSession(refreshed);
+      return refreshed.accessToken;
+    }
     final account = _account;
     if (account == null) return null;
     try {
@@ -285,6 +474,13 @@ class DriveSyncService extends ChangeNotifier {
   /// Token de acceso pidiendo consentimiento si es necesario. Solo debe
   /// llamarse desde interacción del usuario (p. ej. el botón ☁️).
   Future<String> _interactiveToken() async {
+    if (usesDesktopOAuth) {
+      final token = await _silentToken();
+      if (token != null) return token;
+      final ok = await signIn();
+      if (!ok || _desktopSession == null) throw const NotSignedInException();
+      return _desktopSession!.accessToken;
+    }
     final account = _account;
     if (account == null) throw const NotSignedInException();
     final authz = await account.authorizationClient
@@ -305,7 +501,7 @@ class DriveSyncService extends ChangeNotifier {
     String fileName, {
     bool promptForConsent = false,
   }) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     final token = promptForConsent
         ? await _interactiveToken()
         : await _silentToken();      if (token == null) return;
@@ -345,7 +541,7 @@ class DriveSyncService extends ChangeNotifier {
 
   /// Elimina un archivo de Drive por fileId.
   Future<void> deleteFile(String fileId) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     final token = await _interactiveToken();
     final client = _authClient(token);
     try {
@@ -736,7 +932,7 @@ class DriveSyncService extends ChangeNotifier {
     List<ReadableMirrorFile> targetDocMirrors = const [],
     bool syncReadableMirrors = false,
   }) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     void status(SyncStatus s) {
       _syncStatus[note.id] = s;
       if (notebookId != null) _syncStatus[notebookId] = s;
@@ -972,7 +1168,7 @@ class DriveSyncService extends ChangeNotifier {
     required String noteId,
     String? password,
   }) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     final token = await _interactiveToken();
     final client = _authClient(token);
     try {
@@ -1004,7 +1200,7 @@ class DriveSyncService extends ChangeNotifier {
   /// Revisiones de la copia de [noteId] en Drive (la más reciente primero).
   /// Lista vacía si la nota aún no se ha subido.
   Future<List<DriveRevision>> listRevisions(String noteId) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     final client = _authClient(await _interactiveToken());
     try {
       final api = drive.DriveApi(client);
@@ -1036,7 +1232,7 @@ class DriveSyncService extends ChangeNotifier {
   /// [EncryptedBackupException] si está cifrada y falta la contraseña o no
   /// es correcta.
   Future<Note> downloadRevision(DriveRevision revision, {String? password}) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     final client = _authClient(await _interactiveToken());
     try {
       final resp = await client.get(Uri.parse(
@@ -1073,7 +1269,7 @@ class DriveSyncService extends ChangeNotifier {
       [for (final r in await _downloadAll(password: password)) r.note];
 
   Future<List<_RemoteNote>> _downloadAll({String? password}) async {
-    if (_account == null) throw const NotSignedInException();
+    if (!isSignedIn) throw const NotSignedInException();
     final token = await _interactiveToken();
     final client = _authClient(token);
     try {

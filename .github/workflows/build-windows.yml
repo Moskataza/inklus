@@ -1,0 +1,53 @@
+name: Build Windows Release
+
+on:
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: '3.50.x'
+
+jobs:
+  build-windows-release:
+    name: Build Windows Release (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows release
+        shell: pwsh
+        env:
+          GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.GOOGLE_DESKTOP_CLIENT_ID }}
+          GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: |
+          $defines = @()
+          if ($env:GOOGLE_DESKTOP_CLIENT_ID) {
+            $defines += "--dart-define=GOOGLE_DESKTOP_CLIENT_ID=$($env:GOOGLE_DESKTOP_CLIENT_ID)"
+          }
+          if ($env:GOOGLE_DESKTOP_CLIENT_SECRET) {
+            $defines += "--dart-define=GOOGLE_DESKTOP_CLIENT_SECRET=$($env:GOOGLE_DESKTOP_CLIENT_SECRET)"
+          }
+          flutter build windows --release @defines
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "Inklus-kataza-windows-x64.zip" -Force
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: inklus-windows-release
+          path: Inklus-kataza-windows-x64.zip
+          retention-days: 30

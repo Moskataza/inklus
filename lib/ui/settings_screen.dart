@@ -261,15 +261,109 @@ class _SettingsScreenState extends State<SettingsScreen> {
             accent: context.colors.onSurfaceVariant,
           ),
         ],
-        SettingsTile(
-          icon: Icons.vpn_key_outlined,
-          title: 'Google Drive OAuth Client ID',
-          subtitle: _sync.customServerClientId ??
-              'Default (tap to set custom Web Client ID)',
-          onTap: _busy ? null : _editOAuthClientId,
-        ),
+        if (_sync.usesDesktopOAuth)
+          SettingsTile(
+            icon: Icons.vpn_key_outlined,
+            title: 'Google Drive Desktop OAuth',
+            subtitle: _sync.hasDesktopOAuthConfig
+                ? _sync.effectiveDesktopClientId
+                : 'Tap to set Google Desktop Client ID & Secret',
+            onTap: _busy ? null : _editDesktopOAuthCredentials,
+          )
+        else
+          SettingsTile(
+            icon: Icons.vpn_key_outlined,
+            title: 'Google Drive OAuth Client ID',
+            subtitle: _sync.customServerClientId ??
+                'Default (tap to set custom Web Client ID)',
+            onTap: _busy ? null : _editOAuthClientId,
+          ),
       ],
     );
+  }
+
+  Future<bool> _editDesktopOAuthCredentials() async {
+    final idController = TextEditingController(
+      text: _sync.customDesktopClientId ?? _sync.effectiveDesktopClientId,
+    );
+    final secretController = TextEditingController(
+      text: _sync.customDesktopClientSecret ??
+          _sync.effectiveDesktopClientSecret,
+    );
+    final action = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Google Drive Desktop OAuth'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'In Google Cloud Console → Credentials → Create OAuth client ID → '
+                'Desktop app, then paste the Client ID and Client Secret below.',
+              ),
+              const SizedBox(height: Spacing.md),
+              TextField(
+                controller: idController,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Desktop Client ID',
+                  hintText: '123456789-abc.apps.googleusercontent.com',
+                  border: OutlineInputBorder(),
+                ),
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+              ),
+              const SizedBox(height: Spacing.md),
+              TextField(
+                controller: secretController,
+                decoration: const InputDecoration(
+                  labelText: 'Client Secret',
+                  hintText: 'GOCSPX-...',
+                  border: OutlineInputBorder(),
+                ),
+                obscureText: true,
+                autocorrect: false,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          if (_sync.customDesktopClientId != null ||
+              _sync.customDesktopClientSecret != null)
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, 'reset'),
+              child: const Text('Clear'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(context.l10n.commonCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'save'),
+            child: Text(context.l10n.commonSave),
+          ),
+        ],
+      ),
+    );
+    final enteredId = idController.text;
+    final enteredSecret = secretController.text;
+    idController.dispose();
+    secretController.dispose();
+    if (action == null) return false;
+    await _sync.setDesktopOAuthCredentials(
+      clientId: action == 'reset' ? null : enteredId,
+      clientSecret: action == 'reset' ? null : enteredSecret,
+    );
+    if (mounted) {
+      _snack(
+        _sync.hasDesktopOAuthConfig
+            ? 'Desktop OAuth credentials saved'
+            : 'Desktop OAuth credentials cleared',
+      );
+    }
+    return _sync.hasDesktopOAuthConfig;
   }
 
   Future<void> _editOAuthClientId() async {
@@ -412,9 +506,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _signIn() => _run(() async {
-        _afterSignIn(await _sync.signIn());
-      });
+  Future<void> _signIn() async {
+    if (_sync.usesDesktopOAuth && !_sync.hasDesktopOAuthConfig) {
+      final configured = await _editDesktopOAuthCredentials();
+      if (!configured || !mounted) return;
+    }
+    await _run(() async {
+      _afterSignIn(await _sync.signIn());
+    });
+  }
 
   Future<void> _switchAccount() => _run(() async {
         _afterSignIn(await _sync.switchAccount());
