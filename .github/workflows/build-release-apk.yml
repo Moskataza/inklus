@@ -42,7 +42,14 @@ jobs:
         run: flutter pub get
 
       - name: Build signed release APK
-        run: flutter build apk --release --target-platform android-arm,android-arm64
+        env:
+          GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+        run: |
+          if [ -n "$GOOGLE_WEB_CLIENT_ID" ]; then
+            flutter build apk --release --target-platform android-arm,android-arm64 --dart-define=GOOGLE_WEB_CLIENT_ID="$GOOGLE_WEB_CLIENT_ID"
+          else
+            flutter build apk --release --target-platform android-arm,android-arm64
+          fi
 
       - name: Upload signed APK artifact
         uses: actions/upload-artifact@v7

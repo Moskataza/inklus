@@ -104,8 +104,11 @@ class DriveSyncService extends ChangeNotifier {
   /// Cliente OAuth **web** por defecto del proyecto de Google Cloud.
   /// En Android, Credential Manager lo exige como `serverClientId`; puede
   /// sustituirse en Ajustes con un Client ID propio.
-  static const defaultServerClientId =
-      '895214163532-kbqh115nrc5417lbs3b1sqmsguqqeje4.apps.googleusercontent.com';
+  static const defaultServerClientId = String.fromEnvironment(
+    'GOOGLE_WEB_CLIENT_ID',
+    defaultValue:
+        '895214163532-kbqh115nrc5417lbs3b1sqmsguqqeje4.apps.googleusercontent.com',
+  );
   static const _prefServerClientId = 'drive_oauth_server_client_id';
   static const _prefDesktopClientId = 'drive_desktop_oauth_client_id';
   static const _prefDesktopClientSecret = 'drive_desktop_oauth_client_secret';
