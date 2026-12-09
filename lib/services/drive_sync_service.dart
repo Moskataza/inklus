@@ -94,7 +94,7 @@ class DriveSyncService extends ChangeNotifier {
   static final DriveSyncService instance = DriveSyncService._();
 
   static const _driveScope = 'https://www.googleapis.com/auth/drive.file';
-  static const _folderName = 'Inklus';
+  static const _folderName = 'inklus_kataza';
   static const _notebookLmFolderName = 'NotebookLM';
   static const _manifestFileName = 'manifest.json';
   static const _folderMimeType = 'application/vnd.google-apps.folder';
