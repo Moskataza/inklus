@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../models/note.dart';
 import '../../services/drive_sync_service.dart';
+import '../../services/notebooklm_mirror.dart';
 import '../../services/search_service.dart';
 import '../../services/storage_service.dart';
 import '../../services/version_history_service.dart';
@@ -15,13 +16,15 @@ import '../../services/version_history_service.dart';
 /// al salir. El editor cambia `note.body` y llama a [changed].
 class StudyNoteSession {
   StudyNoteSession(this.note, this.notebookId, {StorageService? storage})
-      : _storage = storage ?? StorageService.instance {
+      : _storage = storage ?? StorageService.instance,
+        _lastSyncedNoteTags = List<String>.from(note.tags) {
     unawaited(VersionHistoryService().snapshot(note));
   }
 
   final Note note;
   final String notebookId;
   final StorageService _storage;
+  List<String> _lastSyncedNoteTags;
 
   /// Avisa de un fallo al guardar (la UI muestra un aviso).
   VoidCallback? onSaveError;
@@ -89,10 +92,46 @@ class StudyNoteSession {
   /// Guarda lo pendiente (antes de salir del editor).
   Future<void> flush() => _save();
 
-  /// Al cerrar: guarda, indexa para la búsqueda y sube lo pendiente.
+  /// Al cerrar: guarda, indexa para la búsqueda y sube `.inklus` + espejos
+  /// legibles (Google Docs de NotebookLM + manifest).
   Future<void> close() async {
     await flush();
     await SearchService.instance.indexNote(notebookId, note);
-    unawaited(_runRemote());
+    _remoteTimer?.cancel();
+    _remoteTimer = null;
+    _remotePending = false;
+    unawaited(_runRemoteWithMirrors());
+  }
+
+  Future<void> _runRemoteWithMirrors() async {
+    final sync = DriveSyncService.instance;
+    if (!sync.isSignedIn) return;
+    try {
+      final meta =
+          (await _storage.loadIndex()).where((m) => m.id == notebookId).firstOrNull;
+      if (meta == null || !meta.isSyncEnabled) return;
+      final targets = NotebookLmRouting.affectedTargets(
+        previousNoteTags: _lastSyncedNoteTags,
+        currentNoteTags: note.tags,
+        notebookTags: meta.tags,
+        fallbackNotebookTitle: meta.title,
+      );
+      final targetDocs = await NotebookLmMirrorBuilder.buildTargetDocsForTargets(
+        targets: targets,
+        storage: _storage,
+        search: SearchService.instance,
+      );
+      await sync.backupNote(
+        note,
+        notebookId: notebookId,
+        notebookTitle: meta.title,
+        notebookMeta: meta,
+        targetDocMirrors: targetDocs,
+        syncReadableMirrors: true,
+      );
+      _lastSyncedNoteTags = List<String>.from(note.tags);
+    } catch (e) {
+      debugPrint('StudyNoteSession: sync con espejos falló: $e');
+    }
   }
 }

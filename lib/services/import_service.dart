@@ -139,6 +139,7 @@ abstract final class ImportService {
           pages: doc.pages,
           recordings: doc.recordings,
           flashcards: doc.flashcards,
+          tags: List<String>.from(doc.tags),
         );
         final nb = Notebook(id: newId('nb'), title: doc.title, notes: [note]);
         await s.saveNotebook(nb);

@@ -47,6 +47,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
+    _sync.loadCustomServerClientId();
     _sync.restoreSession();
   }
 
@@ -260,8 +261,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
             accent: context.colors.onSurfaceVariant,
           ),
         ],
+        SettingsTile(
+          icon: Icons.vpn_key_outlined,
+          title: 'Google Drive OAuth Client ID',
+          subtitle: _sync.customServerClientId ??
+              'Default (tap to set custom Web Client ID)',
+          onTap: _busy ? null : _editOAuthClientId,
+        ),
       ],
     );
+  }
+
+  Future<void> _editOAuthClientId() async {
+    final controller = TextEditingController(
+      text: _sync.customServerClientId ?? '',
+    );
+    final action = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Google Drive OAuth Client ID'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enter your Google Cloud Web OAuth Client ID '
+              '(...apps.googleusercontent.com). Leave blank to use the default.',
+            ),
+            const SizedBox(height: Spacing.md),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Web Client ID',
+                hintText: '123456789-abc.apps.googleusercontent.com',
+                border: OutlineInputBorder(),
+              ),
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+            ),
+          ],
+        ),
+        actions: [
+          if (_sync.customServerClientId != null)
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, 'reset'),
+              child: const Text('Reset'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(context.l10n.commonCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'save'),
+            child: Text(context.l10n.commonSave),
+          ),
+        ],
+      ),
+    );
+    final entered = controller.text;
+    controller.dispose();
+    if (action == null) return;
+    await _sync.setCustomServerClientId(action == 'reset' ? null : entered);
+    if (mounted) {
+      _snack(
+        _sync.customServerClientId == null
+            ? 'OAuth Client ID reset to default'
+            : 'OAuth Client ID saved',
+      );
+    }
   }
 
   Widget _accountMenu() => MenuAnchor(

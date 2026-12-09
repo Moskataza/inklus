@@ -87,6 +87,9 @@ class Note {
   /// el respaldo, el .inklus y la limpieza de huérfanas los tienen en cuenta.
   final List<String> attachments;
 
+  /// Etiquetas propias de la nota (p. ej. `nlm:<destino>` para enrutar a NotebookLM).
+  List<String> tags;
+
   Note({
     required this.id,
     required this.title,
@@ -98,10 +101,12 @@ class Note {
     this.kind = NoteKind.ink,
     Map<String, dynamic>? body,
     List<String>? attachments,
+    List<String>? tags,
   })  : recordings = recordings ?? [],
         flashcards = flashcards ?? [],
         body = body ?? {},
-        attachments = attachments ?? [];
+        attachments = attachments ?? [],
+        tags = tags ?? [];
 
   factory Note.newBlank({
     String? id,
@@ -109,6 +114,7 @@ class Note {
     NoteKind kind = NoteKind.ink,
     Map<String, dynamic>? body,
     List<String>? attachments,
+    List<String>? tags,
   }) =>
       Note(
         id: id ?? newId('note'),
@@ -125,6 +131,7 @@ class Note {
               _ => null,
             },
         attachments: attachments,
+        tags: tags,
       );
 
   bool get isInk => kind == NoteKind.ink;
@@ -174,14 +181,20 @@ class Note {
           for (final a in json['attachments'] as List? ?? const [])
             if (a is String) a,
         ],
+        tags: [
+          for (final t in json['tags'] as List? ?? const [])
+            if (t is String) t,
+        ],
       );
 
   /// Crea un Note a partir de un Document legacy (formato antiguo).
   ///
   /// Se usa durante la migración de A3: toma el contenido intacto del
   /// Document plano y lo convierte en un Note.
-  factory Note.fromLegacyDocument(Map<String, dynamic> docJson) =>
-      Note.fromJson(docJson);
+  factory Note.fromLegacyDocument(Map<String, dynamic> docJson) {
+    final copy = Map<String, dynamic>.from(docJson)..remove('tags');
+    return Note.fromJson(copy);
+  }
 
   Map<String, dynamic> toJson() => {
         'schemaVersion': currentSchema,
@@ -195,6 +208,7 @@ class Note {
         if (kind != NoteKind.ink) 'kind': kind.name,
         if (body.isNotEmpty) 'body': body,
         if (attachments.isNotEmpty) 'attachments': attachments,
+        if (tags.isNotEmpty) 'tags': tags,
       };
 
   /// Cambia las rutas de los adjuntos (y donde el contenido las nombre)

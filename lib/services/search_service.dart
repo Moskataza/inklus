@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../models/note.dart';
+import '../models/page.dart';
+import '../models/stroke.dart';
 import 'file_utils.dart';
 import 'storage_service.dart';
 
@@ -61,7 +63,7 @@ class SearchService {
 
   final StorageService _storage;
   final Map<String, _NoteIndex> _index = {};
-  bool _loaded = false;
+  Future<void>? _loadFuture;
 
   Future<File> _file() async {
     final base = await _storage.baseDirectory();
@@ -70,9 +72,9 @@ class SearchService {
 
   /// Carga el índice (una vez). Índices de versiones antiguas se descartan
   /// y se reconstruyen al abrir las notas.
-  Future<void> load() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> load() => _loadFuture ??= _loadImpl();
+
+  Future<void> _loadImpl() async {
     try {
       final f = await _file();
       if (!await f.exists()) return;
@@ -115,29 +117,103 @@ class SearchService {
           _PageIndex(pageId: 'body', typed: note.bodyText, handwriting: '')
         else
           for (final page in note.pages)
-            _PageIndex(
-              pageId: page.id,
-              typed: page.textItems.map((t) => t.text).where((t) => t.isNotEmpty).join('\n'),
-              handwriting: previous?.pages
-                      .where((p) => p.pageId == page.id)
-                      .map((p) => p.handwriting)
-                      .firstOrNull ??
-                  '',
-            ),
+            () {
+              final prev = previous?.pages
+                  .where((p) => p.pageId == page.id)
+                  .firstOrNull;
+              final inkErased =
+                  prev != null && prev.inkHash != 0 && inkFingerprint(page) == 0;
+              return _PageIndex(
+                pageId: page.id,
+                typed: page.textItems
+                    .map((t) => t.text)
+                    .where((t) => t.isNotEmpty)
+                    .join('\n'),
+                handwriting: inkErased ? '' : (prev?.handwriting ?? ''),
+                inkHash: inkErased ? 0 : (prev?.inkHash ?? 0),
+              );
+            }(),
       ],
     );
     await _save();
   }
 
   /// Guarda el texto reconocido de la escritura de una página.
-  Future<void> setHandwriting(String noteId, String pageId, String text) async {
+  Future<void> setHandwriting(
+    String noteId,
+    String pageId,
+    String text, {
+    int? inkHash,
+  }) async {
     await load();
     final note = _index[noteId];
     if (note == null) return;
     final i = note.pages.indexWhere((p) => p.pageId == pageId);
     if (i < 0) return;
-    note.pages[i] = note.pages[i].copyWith(handwriting: text);
+    note.pages[i] = note.pages[i].copyWith(
+      handwriting: text,
+      inkHash: inkHash,
+    );
     await _save();
+  }
+
+  /// Huella determinista de los trazos de tinta visibles de [page].
+  /// Devuelve `0` si la página no tiene trazos de tinta visibles.
+  static int inkFingerprint(Page page) {
+    final visible = [
+      for (final s in page.strokes)
+        if (s.points.isNotEmpty &&
+            s.tool != ToolType.eraser &&
+            s.tool != ToolType.select &&
+            s.tool != ToolType.lasso &&
+            s.tool != ToolType.bucket &&
+            s.tool != ToolType.text)
+          s,
+    ];
+    if (visible.isEmpty) return 0;
+
+    var hash = 0x811c9dc5;
+    void mix(int value) {
+      hash = ((hash ^ value) * 0x01000193) & 0x7fffffff;
+    }
+
+    mix(visible.length);
+    for (final s in visible) {
+      mix(s.tool.index);
+      mix(s.points.length);
+      for (final p in s.points) {
+        mix((p.x * 10).round());
+        mix((p.y * 10).round());
+      }
+    }
+    return hash == 0 ? 1 : hash;
+  }
+
+  /// Texto de escritura reconocida en caché para cada página de [noteId].
+  Future<Map<String, String>> handwritingForNote(String noteId) async {
+    await load();
+    final note = _index[noteId];
+    if (note == null) return const {};
+    return {
+      for (final p in note.pages)
+        if (p.handwriting.trim().isNotEmpty) p.pageId: p.handwriting,
+    };
+  }
+
+  /// Páginas de tinta de [note] con trazos visibles cuya huella difiere de la
+  /// guardada en caché (o que aún no tienen OCR).
+  Future<List<Page>> pagesNeedingOcr(Note note) async {
+    await load();
+    if (!note.isInk) return const [];
+    final cached = {
+      for (final p in _index[note.id]?.pages ?? const <_PageIndex>[])
+        p.pageId: p.inkHash,
+    };
+    return [
+      for (final page in note.pages)
+        if (inkFingerprint(page) case final fp when fp != 0 && cached[page.id] != fp)
+          page,
+    ];
   }
 
   Future<void> removeNote(String noteId) async {
@@ -249,24 +325,36 @@ class _NoteIndex {
 }
 
 class _PageIndex {
-  const _PageIndex({required this.pageId, required this.typed, required this.handwriting});
+  const _PageIndex({
+    required this.pageId,
+    required this.typed,
+    required this.handwriting,
+    this.inkHash = 0,
+  });
 
   final String pageId;
   final String typed;
   final String handwriting;
+  final int inkHash;
 
-  _PageIndex copyWith({String? handwriting}) =>
-      _PageIndex(pageId: pageId, typed: typed, handwriting: handwriting ?? this.handwriting);
+  _PageIndex copyWith({String? handwriting, int? inkHash}) => _PageIndex(
+        pageId: pageId,
+        typed: typed,
+        handwriting: handwriting ?? this.handwriting,
+        inkHash: inkHash ?? this.inkHash,
+      );
 
   factory _PageIndex.fromJson(Map<String, dynamic> j) => _PageIndex(
         pageId: j['id'] as String? ?? '',
         typed: j['typed'] as String? ?? '',
         handwriting: j['ink'] as String? ?? '',
+        inkHash: (j['inkHash'] as num?)?.toInt() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
         'id': pageId,
         if (typed.isNotEmpty) 'typed': typed,
         if (handwriting.isNotEmpty) 'ink': handwriting,
+        if (inkHash != 0) 'inkHash': inkHash,
       };
 }

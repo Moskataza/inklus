@@ -18,6 +18,7 @@ import '../models/image_item.dart';
 import '../models/stroke.dart';
 import '../services/drive_sync_service.dart';
 import '../services/export_service.dart';
+import '../services/notebooklm_mirror.dart';
 import '../services/ocr_service.dart';
 import '../services/pdf_import_service.dart';
 import '../models/page.dart' as model show Page;
@@ -128,12 +129,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final List<Note> _tabs = [widget.note];
   static const _maxTabs = 8;
 
+  /// Etiquetas previas de cada nota abierta para reconstruir también los
+  /// destinos `nlm:` anteriores cuando el usuario cambia las etiquetas.
+  late final Map<String, List<String>> _lastSyncedNoteTags = {
+    widget.note.id: List<String>.from(widget.note.tags),
+  };
+
   Future<void> _switchTab(Note note) async {
     if (identical(note, _c.note)) return;
     await finishRecording(_c);
     await _c.flush();
     unawaited(_search.indexNote(widget.notebookId, _c.note));
     if (!mounted) return;
+    _lastSyncedNoteTags.putIfAbsent(note.id, () => List<String>.from(note.tags));
     setState(() => _c.openNote(note));
     unawaited(_search.indexNote(widget.notebookId, note));
   }
@@ -290,6 +298,109 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
     } catch (e) {
       debugPrint('HomeScreen: sync automático falló: $e');
+    }
+  }
+
+  /// Sincroniza `.inklus` + espejos legibles (PDF, Google Docs por destino
+  /// NotebookLM y `manifest.json`). Si [awaitUpload] es false, renderiza el
+  /// PDF antes de salir y ejecuta OCR/subida en segundo plano.
+  Future<void> _syncWithReadableMirrors({
+    bool promptForConsent = false,
+    bool awaitUpload = true,
+  }) async {
+    if (!_syncService.isSignedIn) return;
+    final metas = await _storage.loadIndex();
+    final meta = metas.where((m) => m.id == widget.notebookId).firstOrNull;
+    if (!promptForConsent && (meta == null || !meta.isSyncEnabled)) return;
+
+    final note = _controller.note;
+    final effectiveMeta = meta ??
+        NotebookMeta(
+          id: widget.notebookId,
+          title: 'Cuaderno',
+          updatedAt: note.updatedAt,
+        );
+
+    _remoteSyncTimer?.cancel();
+    _remoteSyncTimer = null;
+    _remoteSyncPending = false;
+
+    ReadableMirrorFile? pdfMirror;
+    try {
+      pdfMirror = await NotebookLmMirrorBuilder.buildNotePdf(
+        note,
+        notebook: effectiveMeta,
+        imageCache: _imageService.cache,
+        imagesFor: _exportImages,
+      );
+    } catch (e) {
+      debugPrint('HomeScreen: render PDF espejo falló: $e');
+    }
+
+    Future<void> upload() async {
+      await _search.indexNote(widget.notebookId, note);
+      if (OcrService.isSupported && note.isInk) {
+        try {
+          final dirtyPages = await _search.pagesNeedingOcr(note);
+          for (final page in dirtyPages) {
+            try {
+              final res = await OcrService.recognizePageInk(
+                page,
+                sheetSize: page.template.sheetSize,
+              );
+              await _search.setHandwriting(
+                note.id,
+                page.id,
+                res.text,
+                inkHash: SearchService.inkFingerprint(page),
+              );
+            } catch (e) {
+              debugPrint('HomeScreen: OCR página ${page.id} falló: $e');
+            }
+          }
+        } catch (e) {
+          debugPrint('HomeScreen: OCR espejo falló: $e');
+        }
+      }
+
+      List<ReadableMirrorFile> targetDocs = const [];
+      try {
+        final previousTags = _lastSyncedNoteTags[note.id] ?? note.tags;
+        final targets = NotebookLmRouting.affectedTargets(
+          previousNoteTags: previousTags,
+          currentNoteTags: note.tags,
+          notebookTags: effectiveMeta.tags,
+          fallbackNotebookTitle: effectiveMeta.title,
+        );
+        targetDocs = await NotebookLmMirrorBuilder.buildTargetDocsForTargets(
+          targets: targets,
+          storage: _storage,
+          search: _search,
+          includeNotebookIds: promptForConsent ? {widget.notebookId} : const {},
+        );
+      } catch (e) {
+        debugPrint('HomeScreen: docs NotebookLM fallaron: $e');
+      }
+
+      await _syncService.backupNote(
+        note,
+        notebookId: widget.notebookId,
+        notebookTitle: effectiveMeta.title,
+        notebookMeta: effectiveMeta,
+        notePdfMirror: pdfMirror,
+        targetDocMirrors: targetDocs,
+        syncReadableMirrors: true,
+        promptForConsent: promptForConsent,
+      );
+      _lastSyncedNoteTags[note.id] = List<String>.from(note.tags);
+    }
+
+    if (awaitUpload) {
+      await upload();
+    } else {
+      unawaited(upload().catchError((Object e) {
+        debugPrint('HomeScreen: sync al salir falló: $e');
+      }));
     }
   }
 
@@ -571,8 +682,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
     ));
     try {
+      final page = _c.page;
       final result = await OcrService.recognizeSmart(
-        _c.page,
+        page,
         sheetSize: _c.sheetSize,
         imageCache: _imageService.cache,
       );
@@ -584,7 +696,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return;
       }
       // Lo reconocido queda buscable.
-      unawaited(_search.setHandwriting(_c.note.id, _c.page.id, result.text));
+      unawaited(
+        _search.setHandwriting(
+          _c.note.id,
+          page.id,
+          result.text,
+          inkHash: SearchService.inkFingerprint(page),
+        ),
+      );
 
       // Mostrar resultado y permitir copiar.
       await showDialog<void>(
@@ -881,15 +1000,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _backupNow() async {
     setState(() => _syncing = true);
     try {
-      // A8: backup individual por Note (no el Document completo).
-      final metas = await _storage.loadIndex();
-      final meta = metas.where((m) => m.id == widget.notebookId).firstOrNull;
-      await _syncService.backupNote(
-        _c.note,
-        notebookId: widget.notebookId,
-        notebookTitle: meta?.title,
-        promptForConsent: true,
-      );
+      await _controller.flush();
+      await _syncWithReadableMirrors(promptForConsent: true, awaitUpload: true);
       if (mounted) _snack(context.l10n.edNoteSynced);
     } catch (e) {
       if (mounted) _snack(_l10n.uploadFailed('$e'));
@@ -1263,7 +1375,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             page.strokes,
             sheetSize: page.template.sheetSize,
           );
-          await _search.setHandwriting(_c.note.id, page.id, result.text);
+          await _search.setHandwriting(
+            _c.note.id,
+            page.id,
+            result.text,
+            inkHash: SearchService.inkFingerprint(page),
+          );
           n++;
         }
         return n;
@@ -1794,6 +1911,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // intervalo mínimo del historial). No bloquea la navegación.
     if (_controller.note.updatedAt != _openedAt) {
       unawaited(_versions.snapshot(_controller.note));
+    }
+    if (_remoteSyncPending || _controller.note.updatedAt != _openedAt) {
+      await _syncWithReadableMirrors(promptForConsent: false, awaitUpload: false);
     }
     if (mounted) Navigator.of(context).pop();
   }

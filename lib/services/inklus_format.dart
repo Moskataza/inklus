@@ -250,6 +250,8 @@ class InklusFormat {
       createdAt: document.createdAt,
       updatedAt: document.updatedAt,
       pages: pages,
+      colorValue: document.colorValue,
+      tags: document.tags,
     );
 
     final archive = Archive();
@@ -354,6 +356,8 @@ class InklusFormat {
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
       pages: pages,
+      colorValue: doc.colorValue,
+      tags: doc.tags,
       recordings: recordings,
       flashcards: entries[_flashcardsEntry] == null
           ? null
@@ -372,6 +376,7 @@ class InklusFormat {
       createdAt: note.createdAt,
       updatedAt: note.updatedAt,
       pages: note.pages,
+      tags: note.tags,
       recordings: note.recordings,
       flashcards: note.flashcards,
     );
@@ -389,6 +394,7 @@ class InklusFormat {
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
       pages: doc.pages,
+      tags: doc.tags,
       recordings: doc.recordings,
       flashcards: doc.flashcards,
     );
@@ -454,6 +460,7 @@ class InklusFormat {
       kind: kind,
       body: json['body'] is Map<String, dynamic> ? json['body'] as Map<String, dynamic> : null,
       attachments: attachments,
+      tags: note.tags,
     );
     out.remapPaths((p) => p.startsWith(scheme) ? extracted[p.substring(scheme.length)] : null);
     return out;
@@ -519,6 +526,7 @@ class InklusFormat {
         'recordings': await _embedRecordings(note.recordings, audio),
       if (note.flashcards.isNotEmpty)
         'flashcards': [for (final c in note.flashcards) c.toJson()],
+      if (note.tags.isNotEmpty) 'tags': note.tags,
       if (!note.isInk || note.attachments.isNotEmpty) ...await _embedStudy(note, files),
     };
   }
@@ -567,6 +575,10 @@ class InklusFormat {
       updatedAt:
           DateTime.tryParse(json['updatedAt'] as String? ?? '') ?? DateTime.now(),
       pages: pages,
+      tags: [
+        for (final t in json['tags'] as List? ?? const [])
+          if (t is String) t,
+      ],
     );
   }
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import 'dart:async';
 import 'dart:typed_data';
 
 
@@ -7,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/l10n.dart';
 import '../models/id.dart';
@@ -14,6 +16,7 @@ import '../models/note.dart';
 import '../models/notebook.dart';
 import 'inklus_format.dart';
 import 'backup_crypto.dart';
+import 'notebooklm_mirror.dart';
 import 'storage_service.dart';
 
 /// Avisos de Drive que la UI traduce y muestra.
@@ -80,21 +83,79 @@ class EncryptedBackupException implements Exception {
 class DriveSyncService extends ChangeNotifier {
   DriveSyncService._();
 
+  /// Constructor aislado para tests (evita compartir caché de carpetas).
+  @visibleForTesting
+  DriveSyncService.forTesting();
+
   /// Instancia única: la sesión y el estado de sincronización se comparten
   /// entre la biblioteca y el editor.
   static final DriveSyncService instance = DriveSyncService._();
 
   static const _driveScope = 'https://www.googleapis.com/auth/drive.file';
   static const _folderName = 'Inklus';
+  static const _notebookLmFolderName = 'NotebookLM';
+  static const _manifestFileName = 'manifest.json';
   static const _folderMimeType = 'application/vnd.google-apps.folder';
   static const _inklusMimeType = 'application/x-inklus';
+  static const _jsonMimeType = 'application/json';
 
-  /// Cliente OAuth **web** del proyecto de Google Cloud (el mismo que
-  /// `default_web_client_id` en `android/app/src/main/res/values/strings.xml`).
-  /// En Android, Credential Manager lo exige como `serverClientId`; se pasa
-  /// explícito para no depender de que el recurso sobreviva al shrinker.
-  static const _serverClientId =
+  /// Cliente OAuth **web** por defecto del proyecto de Google Cloud.
+  /// En Android, Credential Manager lo exige como `serverClientId`; puede
+  /// sustituirse en Ajustes con un Client ID propio.
+  static const defaultServerClientId =
       '895214163532-kbqh115nrc5417lbs3b1sqmsguqqeje4.apps.googleusercontent.com';
+  static const _prefServerClientId = 'drive_oauth_server_client_id';
+
+  String? _customServerClientId;
+  bool _oauthLoaded = false;
+
+  /// Client ID OAuth web personalizado guardado por el usuario, o `null` si
+  /// se usa el valor por defecto.
+  String? get customServerClientId => _customServerClientId;
+
+  /// Client ID OAuth web activo para Google Sign-In en Android.
+  String get effectiveServerClientId =>
+      (_customServerClientId != null && _customServerClientId!.isNotEmpty)
+          ? _customServerClientId!
+          : defaultServerClientId;
+
+  Future<String?> loadCustomServerClientId() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString(_prefServerClientId)?.trim();
+      _customServerClientId = (saved == null || saved.isEmpty) ? null : saved;
+    } catch (e) {
+      debugPrint('DriveSyncService.loadCustomServerClientId: $e');
+    }
+    _oauthLoaded = true;
+    notifyListeners();
+    return _customServerClientId;
+  }
+
+  /// Guarda (o borra si es null/vacío) un Web OAuth Client ID personalizado
+  /// y reinicia la configuración de Google Sign-In para aplicarlo.
+  Future<void> setCustomServerClientId(String? clientId) async {
+    final normalized = clientId?.trim();
+    final next =
+        (normalized == null || normalized.isEmpty) ? null : normalized;
+    final prefs = await SharedPreferences.getInstance();
+    if (next == null) {
+      await prefs.remove(_prefServerClientId);
+    } else {
+      await prefs.setString(_prefServerClientId, next);
+    }
+    _customServerClientId = next;
+    _oauthLoaded = true;
+    if (_account != null) {
+      try {
+        await GoogleSignIn.instance.signOut();
+      } catch (_) {}
+      _account = null;
+    }
+    _initFuture = null;
+    _restoreAttempted = false;
+    notifyListeners();
+  }
 
   GoogleSignInAccount? _account;
   bool _restoreAttempted = false;
@@ -103,9 +164,14 @@ class DriveSyncService extends ChangeNotifier {
   /// termine antes de cualquier otra llamada (si no, el sign-in falla con
   /// "serverClientId must be provided").
   Future<void>? _initFuture;
-  Future<void> _ensureInitialized() => _initFuture ??= GoogleSignIn.instance
-      .initialize(serverClientId: _serverClientId)
-      .catchError((Object e) {
+  Future<void> _ensureInitialized() => _initFuture ??= () async {
+        if (!_oauthLoaded) {
+          await loadCustomServerClientId();
+        }
+        await GoogleSignIn.instance.initialize(
+          serverClientId: effectiveServerClientId,
+        );
+      }().catchError((Object e) {
         _initFuture = null; // permitir reintentar
         throw e;
       });
@@ -376,6 +442,244 @@ class DriveSyncService extends ChangeNotifier {
     return cleaned.length > 80 ? cleaned.substring(0, 80).trim() : cleaned;
   }
 
+  static String _escapeQuery(String value) =>
+      value.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+
+  /// Subcarpeta `Inklus/NotebookLM` para los Google Docs espejo.
+  Future<String> _ensureNotebookLmFolder(
+    drive.DriveApi api,
+    String rootId,
+  ) async {
+    const cacheKey = 'folder:notebooklm';
+    final cached = _folderIds[cacheKey];
+    if (cached != null) return cached;
+    final found = await api.files.list(
+      q: "'$rootId' in parents and mimeType = '$_folderMimeType' and "
+          "appProperties has { key='folderKind' and value='notebooklm' } "
+          "and trashed = false",
+      $fields: 'files(id,name)',
+    );
+    final hit = (found.files ?? const <drive.File>[]).firstOrNull;
+    if (hit?.id != null) {
+      return _folderIds[cacheKey] = hit!.id!;
+    }
+    final created = await api.files.create(drive.File(
+      name: _notebookLmFolderName,
+      mimeType: _folderMimeType,
+      parents: [rootId],
+      appProperties: {'folderKind': 'notebooklm'},
+    ));
+    return _folderIds[cacheKey] = created.id!;
+  }
+
+  /// Crea o actualiza un archivo espejo preservando su `fileId`.
+  Future<String?> _upsertMirrorFile(
+    drive.DriveApi api, {
+    required String parentId,
+    required String query,
+    required ReadableMirrorFile mirror,
+    required bool includeMimeTypeOnUpdate,
+  }) async {
+    final found = await api.files.list(
+      q: query,
+      $fields: 'files(id,name,parents)',
+    );
+    final existing = (found.files ?? const <drive.File>[]).firstOrNull;
+    final media = commons.Media(
+      Stream<List<int>>.value(mirror.bytes),
+      mirror.bytes.length,
+      contentType: mirror.uploadMimeType,
+    );
+    if (existing?.id == null) {
+      final created = await api.files.create(
+        drive.File(
+          name: mirror.fileName,
+          mimeType: mirror.targetDriveMimeType,
+          description: mirror.driveDescription,
+          appProperties: mirror.appProperties,
+          parents: [parentId],
+        ),
+        uploadMedia: media,
+        $fields: 'id',
+      );
+      return created.id;
+    }
+    final parents = existing!.parents ?? const <String>[];
+    final misplaced = !parents.contains(parentId);
+    final updated = await api.files.update(
+      drive.File(
+        name: mirror.fileName,
+        mimeType: includeMimeTypeOnUpdate ? mirror.targetDriveMimeType : null,
+        description: mirror.driveDescription,
+        appProperties: mirror.appProperties,
+      ),
+      existing.id!,
+      uploadMedia: media,
+      addParents: misplaced ? parentId : null,
+      removeParents:
+          misplaced && parents.isNotEmpty ? parents.join(',') : null,
+      $fields: 'id',
+    );
+    return updated.id ?? existing.id;
+  }
+
+  Future<void> _backupQueue = Future<void>.value();
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _backupQueue = _backupQueue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  /// Busca `Inklus/manifest.json` en [rootId] excluyendo carpetas para no
+  /// colisionar con un cuaderno llamado `manifest.json`.
+  Future<drive.File?> _findManifestFile(
+    drive.DriveApi api,
+    String rootId,
+  ) async {
+    final byProp = await api.files.list(
+      q: "'$rootId' in parents and "
+          "name = '${_escapeQuery(_manifestFileName)}' and "
+          "mimeType != '$_folderMimeType' and "
+          "appProperties has { key='mirrorKind' and value='manifest' } and "
+          "trashed = false",
+      $fields: 'files(id,name,parents)',
+    );
+    final hit = (byProp.files ?? const <drive.File>[]).firstOrNull;
+    if (hit != null) return hit;
+
+    final byMime = await api.files.list(
+      q: "'$rootId' in parents and "
+          "name = '${_escapeQuery(_manifestFileName)}' and "
+          "mimeType = '$_jsonMimeType' and "
+          "trashed = false",
+      $fields: 'files(id,name,parents)',
+    );
+    return (byMime.files ?? const <drive.File>[]).firstOrNull;
+  }
+
+  /// Lee, fusiona y escribe `Inklus/manifest.json` en [rootId].
+  Future<void> _updateManifest(
+    drive.DriveApi api,
+    String rootId,
+    DriveManifestEntry entry, {
+    bool preservePdfIfNull = false,
+    bool preserveDocsIfEmpty = false,
+  }) async {
+    final existing = await _findManifestFile(api, rootId);
+    var manifest = DriveManifest.empty();
+    if (existing?.id != null) {
+      final response = await api.files.get(
+        existing!.id!,
+        downloadOptions: commons.DownloadOptions.fullMedia,
+      );
+      if (response is commons.Media) {
+        final builder = BytesBuilder();
+        await for (final chunk in response.stream) {
+          builder.add(chunk);
+        }
+        final parsed = DriveManifest.tryFromJsonBytes(builder.toBytes());
+        if (parsed == null) {
+          debugPrint(
+            'DriveSyncService: manifest.json corrupto o truncado; se omite la sobrescritura.',
+          );
+          return;
+        }
+        manifest = parsed;
+      }
+    }
+    final merged = manifest.mergeEntry(
+      entry,
+      preservePdfIfNull: preservePdfIfNull,
+      preserveDocsIfEmpty: preserveDocsIfEmpty,
+    );
+    final bytes = merged.toJsonBytes();
+    final media = commons.Media(
+      Stream<List<int>>.value(bytes),
+      bytes.length,
+      contentType: _jsonMimeType,
+    );
+    if (existing?.id == null) {
+      await api.files.create(
+        drive.File(
+          name: _manifestFileName,
+          mimeType: _jsonMimeType,
+          parents: [rootId],
+          appProperties: {'mirrorKind': 'manifest'},
+        ),
+        uploadMedia: media,
+      );
+    } else {
+      await api.files.update(
+        drive.File(
+          name: _manifestFileName,
+          mimeType: _jsonMimeType,
+          appProperties: {'mirrorKind': 'manifest'},
+        ),
+        existing!.id!,
+        uploadMedia: media,
+      );
+    }
+  }
+
+  /// Elimina los espejos en texto plano de [noteId] cuando la nota pasa a
+  /// sincronizarse cifrada.
+  Future<void> _scrubPlaintextMirrorsForEncryptedNote(
+    drive.DriveApi api,
+    String rootId,
+    String noteId,
+  ) async {
+    try {
+      final pdfs = await api.files.list(
+        q: "appProperties has { key='mirrorKind' and value='note_pdf' } "
+            "and appProperties has { key='noteId' and value='${_escapeQuery(noteId)}' } "
+            "and trashed = false",
+        $fields: 'files(id)',
+      );
+      for (final f in pdfs.files ?? const <drive.File>[]) {
+        if (f.id != null) {
+          await api.files.delete(f.id!);
+        }
+      }
+
+      final existing = await _findManifestFile(api, rootId);
+      if (existing?.id == null) return;
+      final response = await api.files.get(
+        existing!.id!,
+        downloadOptions: commons.DownloadOptions.fullMedia,
+      );
+      if (response is! commons.Media) return;
+      final builder = BytesBuilder();
+      await for (final chunk in response.stream) {
+        builder.add(chunk);
+      }
+      final parsed = DriveManifest.tryFromJsonBytes(builder.toBytes());
+      if (parsed == null || !parsed.notes.containsKey(noteId)) return;
+      final updatedBytes = parsed.removeEntry(noteId).toJsonBytes();
+      await api.files.update(
+        drive.File(
+          name: _manifestFileName,
+          mimeType: _jsonMimeType,
+          appProperties: {'mirrorKind': 'manifest'},
+        ),
+        existing.id!,
+        uploadMedia: commons.Media(
+          Stream<List<int>>.value(updatedBytes),
+          updatedBytes.length,
+          contentType: _jsonMimeType,
+        ),
+      );
+    } catch (e) {
+      debugPrint('DriveSyncService: scrub encrypted mirrors failed: $e');
+    }
+  }
+
   /// Busca un archivo por nombre dentro de la carpeta.
   Future<drive.File?> _findFile(
     drive.DriveApi api,
@@ -384,7 +688,7 @@ class DriveSyncService extends ChangeNotifier {
   ) async {
     final result = await api.files.list(
       q: "'$folderId' in parents and "
-          "name = '$name' and trashed = false",
+          "name = '${_escapeQuery(name)}' and trashed = false",
       $fields: 'files(id,name,parents)',
     );
     final files = result.files ?? [];
@@ -400,7 +704,8 @@ class DriveSyncService extends ChangeNotifier {
     String noteId,
   ) async {
     final result = await api.files.list(
-      q: "appProperties has { key='noteId' and value='$noteId' } "
+      q: "mimeType = '$_inklusMimeType' and "
+          "appProperties has { key='noteId' and value='${_escapeQuery(noteId)}' } "
           "and trashed = false",
       $fields: 'files(id,name,parents)',
     );
@@ -413,7 +718,9 @@ class DriveSyncService extends ChangeNotifier {
   // Variantes para Note (nuevo formato v2)
   // -------------------------------------------------------------------------
 
-  /// Sube un Note individual a Drive como archivo .inklus.
+  /// Sube un Note individual a Drive como archivo .inklus y, opcionalmente,
+  /// sincroniza sus espejos legibles (PDF, Google Docs por destino NotebookLM
+  /// y `Inklus/manifest.json`) cuando no hay cifrado.
   ///
   /// Cada Note se sincroniza por separado para minimizar tráfico y conflictos.
   /// Organización en Drive: `Inklus/<Cuaderno>/<Nota>.inklus`. Si se pasa
@@ -424,6 +731,10 @@ class DriveSyncService extends ChangeNotifier {
     String? notebookTitle,
     bool promptForConsent = false,
     String? password,
+    NotebookMeta? notebookMeta,
+    ReadableMirrorFile? notePdfMirror,
+    List<ReadableMirrorFile> targetDocMirrors = const [],
+    bool syncReadableMirrors = false,
   }) async {
     if (_account == null) throw const NotSignedInException();
     void status(SyncStatus s) {
@@ -445,56 +756,214 @@ class DriveSyncService extends ChangeNotifier {
       return;
     }
 
+    final client = _authClient(token);
     try {
-      var bytes = await InklusFormat.exportNoteBytes(note);
-      if (password != null && password.isNotEmpty) {
-        bytes = await _encryptBytes(bytes, password);
-      }
-
-      final client = _authClient(token);
-      try {
-        final api = drive.DriveApi(client);
-        final rootId = await _ensureFolder(api);
-        final targetId = notebookId == null
-            ? rootId
-            : await _ensureNotebookFolder(
-                api, rootId, notebookId, notebookTitle ?? 'Cuaderno');
-        final name = '${_cleanName(note.title, fallback: 'Nota')}.inklus';
-        final existing = await _findNoteFile(api, rootId, note.id);
-        final media = commons.Media(
-          Stream<List<int>>.value(bytes),
-          bytes.length,
-          contentType: _inklusMimeType,
-        );
-        final meta = drive.File(
-          name: name,
-          mimeType: _inklusMimeType,
-          appProperties: {'noteId': note.id, 'notebookId': ?notebookId},
-        );
-        if (existing == null) {
-          meta.parents = [targetId];
-          await api.files.create(meta, uploadMedia: media);
-        } else {
-          // Si el cuaderno se renombró/movió o la copia es de una versión
-          // antigua (raíz), se recoloca en su carpeta actual.
-          final parents = existing.parents ?? const <String>[];
-          final misplaced = !parents.contains(targetId);
-          await api.files.update(
-            meta,
-            existing.id!,
-            uploadMedia: media,
-            addParents: misplaced ? targetId : null,
-            removeParents: misplaced && parents.isNotEmpty ? parents.join(',') : null,
-          );
-        }
-        status(SyncStatus.synced);
-        onSyncComplete?.call(SyncNotice.noteSynced);
-      } finally {
-        client.close();
-      }
+      await _backupNoteWithClient(
+        client,
+        note,
+        notebookId: notebookId,
+        notebookTitle: notebookTitle,
+        password: password,
+        notebookMeta: notebookMeta,
+        notePdfMirror: notePdfMirror,
+        targetDocMirrors: targetDocMirrors,
+        syncReadableMirrors: syncReadableMirrors,
+      );
+      status(SyncStatus.synced);
+      onSyncComplete?.call(SyncNotice.noteSynced);
     } catch (e) {
       status(SyncStatus.error);
       rethrow;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Ejecuta la lógica real de [backupNote] contra un [http.Client] inyectado
+  /// (para tests sin Google Sign-In).
+  @visibleForTesting
+  Future<void> backupNoteWithClient(
+    http.Client client,
+    Note note, {
+    String? notebookId,
+    String? notebookTitle,
+    String? password,
+    NotebookMeta? notebookMeta,
+    ReadableMirrorFile? notePdfMirror,
+    List<ReadableMirrorFile> targetDocMirrors = const [],
+    bool syncReadableMirrors = false,
+  }) =>
+      _backupNoteWithClient(
+        client,
+        note,
+        notebookId: notebookId,
+        notebookTitle: notebookTitle,
+        password: password,
+        notebookMeta: notebookMeta,
+        notePdfMirror: notePdfMirror,
+        targetDocMirrors: targetDocMirrors,
+        syncReadableMirrors: syncReadableMirrors,
+      );
+
+  Future<void> _backupNoteWithClient(
+    http.Client client,
+    Note note, {
+    String? notebookId,
+    String? notebookTitle,
+    String? password,
+    NotebookMeta? notebookMeta,
+    ReadableMirrorFile? notePdfMirror,
+    List<ReadableMirrorFile> targetDocMirrors = const [],
+    bool syncReadableMirrors = false,
+  }) =>
+      _serialized(
+        () => _backupNoteWithClientImpl(
+          client,
+          note,
+          notebookId: notebookId,
+          notebookTitle: notebookTitle,
+          password: password,
+          notebookMeta: notebookMeta,
+          notePdfMirror: notePdfMirror,
+          targetDocMirrors: targetDocMirrors,
+          syncReadableMirrors: syncReadableMirrors,
+        ),
+      );
+
+  Future<void> _backupNoteWithClientImpl(
+    http.Client client,
+    Note note, {
+    String? notebookId,
+    String? notebookTitle,
+    String? password,
+    NotebookMeta? notebookMeta,
+    ReadableMirrorFile? notePdfMirror,
+    List<ReadableMirrorFile> targetDocMirrors = const [],
+    bool syncReadableMirrors = false,
+  }) async {
+    final isEncrypted = password != null && password.isNotEmpty;
+    NotebookLmMirrorBuilder.markNoteEncrypted(note.id, isEncrypted);
+    var bytes = await InklusFormat.exportNoteBytes(note);
+    if (isEncrypted) {
+      bytes = await _encryptBytes(bytes, password);
+    }
+
+    final api = drive.DriveApi(client);
+    final rootId = await _ensureFolder(api);
+    final effectiveNotebookId = notebookId ?? notebookMeta?.id;
+    final effectiveNotebookTitle =
+        notebookTitle ?? notebookMeta?.title ?? 'Cuaderno';
+    final targetId = effectiveNotebookId == null
+        ? rootId
+        : await _ensureNotebookFolder(
+            api,
+            rootId,
+            effectiveNotebookId,
+            effectiveNotebookTitle,
+          );
+    final name = '${_cleanName(note.title, fallback: 'Nota')}.inklus';
+    final existing = await _findNoteFile(api, rootId, note.id);
+    final media = commons.Media(
+      Stream<List<int>>.value(bytes),
+      bytes.length,
+      contentType: _inklusMimeType,
+    );
+    final meta = drive.File(
+      name: name,
+      mimeType: _inklusMimeType,
+      appProperties: {'noteId': note.id, 'notebookId': ?effectiveNotebookId},
+    );
+    if (existing == null) {
+      meta.parents = [targetId];
+      await api.files.create(meta, uploadMedia: media);
+    } else {
+      // Si el cuaderno se renombró/movió o la copia es de una versión
+      // antigua (raíz), se recoloca en su carpeta actual.
+      final parents = existing.parents ?? const <String>[];
+      final misplaced = !parents.contains(targetId);
+      await api.files.update(
+        meta,
+        existing.id!,
+        uploadMedia: media,
+        addParents: misplaced ? targetId : null,
+        removeParents:
+            misplaced && parents.isNotEmpty ? parents.join(',') : null,
+      );
+    }
+
+    // Invariante de seguridad: nunca subir espejos legibles ni manifest si la
+    // copia está cifrada. Si existía una copia previa en Drive, limpiar sus
+    // espejos en texto plano.
+    if (isEncrypted) {
+      if (existing != null) {
+        await _scrubPlaintextMirrorsForEncryptedNote(api, rootId, note.id);
+      }
+      return;
+    }
+    if (!syncReadableMirrors) return;
+
+    try {
+      String? pdfFileId;
+      if (notePdfMirror != null) {
+        pdfFileId = await _upsertMirrorFile(
+          api,
+          parentId: targetId,
+          query: "appProperties has { key='mirrorKind' and value='note_pdf' } "
+              "and appProperties has { key='noteId' and value='${_escapeQuery(note.id)}' } "
+              "and trashed = false",
+          mirror: notePdfMirror,
+          includeMimeTypeOnUpdate: true,
+        );
+      }
+
+      final docFileIds = <String, String>{};
+      if (targetDocMirrors.isNotEmpty) {
+        final nlmFolderId = await _ensureNotebookLmFolder(api, rootId);
+        for (final doc in targetDocMirrors) {
+          final targetName = doc.appProperties['nlmTarget'] ?? doc.fileName;
+          final docId = await _upsertMirrorFile(
+            api,
+            parentId: nlmFolderId,
+            query: "appProperties has { key='mirrorKind' and value='nlm_doc' } "
+                "and appProperties has { key='nlmTarget' and value='${_escapeQuery(targetName)}' } "
+                "and trashed = false",
+            mirror: doc,
+            includeMimeTypeOnUpdate: false,
+          );
+          if (docId != null) {
+            docFileIds[targetName] = docId;
+          }
+        }
+      }
+
+      final nbTags = notebookMeta?.tags ?? const <String>[];
+      final targets = NotebookLmRouting.resolveTargets(
+        noteTags: note.tags,
+        notebookTags: nbTags,
+        fallbackNotebookTitle: effectiveNotebookTitle,
+      );
+      final mergedTags = NotebookLmRouting.mergedTags(note.tags, nbTags);
+      await _updateManifest(
+        api,
+        rootId,
+        DriveManifestEntry(
+          noteId: note.id,
+          noteTitle: note.title,
+          noteKind: note.kind.name,
+          notebookId: effectiveNotebookId ?? '',
+          notebookTitle: effectiveNotebookTitle,
+          tags: mergedTags,
+          notebookLmTargets: targets,
+          updatedAt: note.updatedAt,
+          pdfFileId: pdfFileId,
+          pdfFileName: notePdfMirror?.fileName,
+          docFileIds: docFileIds,
+        ),
+        preservePdfIfNull: notePdfMirror == null,
+        preserveDocsIfEmpty: targetDocMirrors.isEmpty,
+      );
+    } catch (e) {
+      debugPrint('DriveSyncService: readable mirror sync failed: $e');
     }
   }
 

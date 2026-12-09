@@ -831,6 +831,7 @@ class StorageService {
         createdAt: copy.createdAt,
         updatedAt: copy.updatedAt,
         pages: copy.pages,
+        tags: List<String>.from(copy.tags),
       );
       newNotes.add(newNote);
     }
@@ -1018,6 +1019,7 @@ class StorageService {
       createdAt: DateTime.now(),
       updatedAt: DateTime.now(),
       pages: copy.pages,
+      tags: List<String>.from(copy.tags),
     );
 
     await _saveNoteRaw(await _baseDir(), newNote);

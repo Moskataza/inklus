@@ -58,9 +58,22 @@ class OcrBlock {
 class OcrService {
   const OcrService._();
 
-  /// Idioma BCP-47 para reconocimiento de tinta.
-  /// 'es' = español; se puede ampliar a otros idiomas.
-  static const String _inkLanguageCode = 'es';
+  /// Resuelve el código BCP-47 para el modelo de tinta digital de ML Kit.
+  ///
+  /// Usa [languageCode] explícito si no está vacío; si no, toma [locale] o el
+  /// locale del dispositivo. El chino (`zh`) se mapea a `zh-Hani`; si el idioma
+  /// viene vacío se usa `'en'`.
+  static String resolveLanguageCode({
+    String? languageCode,
+    ui.Locale? locale,
+  }) {
+    final explicit = languageCode?.trim();
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    final loc = locale ?? ui.PlatformDispatcher.instance.locale;
+    final lang = loc.languageCode.trim().toLowerCase();
+    if (lang == 'zh') return 'zh-Hani';
+    return lang.isNotEmpty ? lang : 'en';
+  }
 
   /// Plataformas soportadas (Android/iOS).
   static bool get isSupported =>
@@ -72,26 +85,26 @@ class OcrService {
   // Modelo de tinta (descarga y cache)
   // -------------------------------------------------------------------------
 
-  static bool _modelDownloaded = false;
+  static final Set<String> _downloadedModels = {};
 
   /// Verifica y descarga el modelo de reconocimiento de tinta si es necesario.
   ///
   /// Llamar antes de `recognizeStrokes()` para garantizar que el modelo
   /// esté disponible. Es silencioso: si la descarga falla, se devuelve false
   /// para que el caller pueda usar el fallback de bitmap.
-  static Future<bool> ensureInkModel() async {
+  static Future<bool> ensureInkModel({String? languageCode}) async {
     if (!isSupported) return false;
-    if (_modelDownloaded) return true;
+    final model = resolveLanguageCode(languageCode: languageCode);
+    if (_downloadedModels.contains(model)) return true;
     try {
       final manager = ink.DigitalInkRecognizerModelManager();
-      final model = _inkLanguageCode;
       final downloaded = await manager.isModelDownloaded(model);
       if (!downloaded) {
         final ok = await manager.downloadModel(model);
-        _modelDownloaded = ok;
+        if (ok) _downloadedModels.add(model);
         return ok;
       }
-      _modelDownloaded = true;
+      _downloadedModels.add(model);
       return true;
     } catch (e) {
       debugPrint('OcrService.ensureInkModel: $e');
@@ -114,14 +127,17 @@ class OcrService {
   static Future<OcrResult> recognizeStrokes(
     List<Stroke> strokes, {
     required ui.Size sheetSize,
+    String? languageCode,
   }) async {
     if (!isSupported) {
       throw UnsupportedError('OCR is only available on Android and iOS.');
     }
     if (strokes.isEmpty) return const OcrResult(text: '', blocks: []);
 
+    final lang = resolveLanguageCode(languageCode: languageCode);
+
     // Asegurar que el modelo de tinta esté descargado.
-    final modelReady = await ensureInkModel();
+    final modelReady = await ensureInkModel(languageCode: lang);
     if (!modelReady) {
       // Fallback: renderizar a bitmap y usar text recognition.
       return _recognizeFallback(strokes, sheetSize: sheetSize);
@@ -141,7 +157,7 @@ class OcrService {
     );
 
     final recognizer = ink.DigitalInkRecognizer(
-      languageCode: _inkLanguageCode,
+      languageCode: lang,
     );
 
     try {
@@ -189,6 +205,7 @@ class OcrService {
   static Future<OcrResult> recognizePageInk(
     Page page, {
     required ui.Size sheetSize,
+    String? languageCode,
   }) async {
     // Filtrar trazos visibles (no borrador, no herramientas especiales).
     final inkStrokes = page.strokes
@@ -200,7 +217,11 @@ class OcrService {
             s.tool != ToolType.text)
         .toList();
 
-    return recognizeStrokes(inkStrokes, sheetSize: sheetSize);
+    return recognizeStrokes(
+      inkStrokes,
+      sheetSize: sheetSize,
+      languageCode: languageCode,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -283,6 +304,7 @@ class OcrService {
     required ui.Size sheetSize,
     required Map<String, ui.Image> imageCache,
     ImageService? imageService,
+    String? languageCode,
   }) async {
     // Filtrar trazos de escritura (no borradores ni herramientas especiales).
     final inkStrokes = page.strokes
@@ -300,6 +322,7 @@ class OcrService {
         final inkResult = await recognizeStrokes(
           inkStrokes,
           sheetSize: sheetSize,
+          languageCode: languageCode,
         );
         // Si la tinta devolvió texto, usarlo.
         if (!inkResult.isEmpty) return inkResult;
