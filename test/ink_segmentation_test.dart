@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import 'dart:ui' show Locale;
+import 'dart:ui' show Locale, Rect;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inklus/logic/ink_segmentation.dart';
@@ -209,6 +209,94 @@ void main() {
           preferredLocales: const [Locale('en', 'US'), Locale('es', 'ES')],
         ),
         'en',
+      );
+    });
+  });
+
+  group('Tier 1 HWR upgrades (columns, underlines, WritingArea normalization, post-processing)', () {
+    test('excludes freehand underline beneath text and marks the line as highlighted', () {
+      final page = _makePage([
+        _boxStroke(id: 'w1', left: 50, top: 100, width: 22, height: 24),
+        _boxStroke(id: 'w2', left: 82, top: 100, width: 22, height: 24),
+        _boxStroke(id: 'w3', left: 114, top: 100, width: 22, height: 24),
+        // Long flat underline directly underneath y=128
+        _lineStroke(id: 'ul', x1: 48, y1: 129, x2: 140, y2: 130),
+      ]);
+
+      final analysis = InkSegmenter.analyzePage(page);
+      expect(analysis.lines, hasLength(1));
+      expect(analysis.lines.first.strokes.map((s) => s.id), ['w1', 'w2', 'w3']);
+      expect(analysis.lines.first.emphasis, contains(InkEmphasisKind.highlighted));
+    });
+
+    test('splits multi-line 2-column layout left-column-first without fusing columns', () {
+      final page = _makePage([
+        // Left column (x: 50..120, 2 lines at y=100 and y=180)
+        _boxStroke(id: 'L1', left: 50, top: 100, width: 60, height: 24),
+        _boxStroke(id: 'L2', left: 50, top: 180, width: 60, height: 24),
+        // Right column (x: 500..570, 2 lines at y=100 and y=180)
+        _boxStroke(id: 'R1', left: 500, top: 100, width: 60, height: 24),
+        _boxStroke(id: 'R2', left: 500, top: 180, width: 60, height: 24),
+      ]);
+
+      final analysis = InkSegmenter.analyzePage(page);
+      expect(analysis.lines, hasLength(4));
+      expect(
+        analysis.lines.map((l) => l.strokes.first.id).toList(),
+        ['L1', 'L2', 'R1', 'R2'],
+      );
+    });
+
+    test('normalizes strokes to tight WritingArea origin with realistic timestamps and dot preservation', () {
+      final s1 = Stroke(
+        id: 's1',
+        tool: ToolType.pen,
+        colorValue: 0xFF000000,
+        size: 3.0,
+        points: const [
+          StrokePoint(500, 800, 0.5),
+          StrokePoint(500, 800, 0.5), // duplicate point
+          StrokePoint(530, 820, 0.5),
+        ],
+      );
+      final dot = Stroke(
+        id: 'dot',
+        tool: ToolType.pen,
+        colorValue: 0xFF000000,
+        size: 3.0,
+        points: const [StrokePoint(545, 805, 0.5)],
+      );
+
+      final norm = OcrService.normalizeStrokesForWritingArea(
+        [s1, dot],
+        bounds: const Rect.fromLTRB(500, 800, 545, 820),
+        charScale: 24.0,
+      );
+
+      expect(norm.inkStrokes, hasLength(2));
+      // Translated near (0,0) + padding, not raw (500, 800)
+      expect(norm.inkStrokes.first.points.first.x, lessThan(40));
+      expect(norm.inkStrokes.first.points.first.y, lessThan(40));
+      // Tight single-line WritingArea (not 1191x1684 sheet)
+      expect(norm.writingArea.height, lessThan(80));
+      // Duplicate removed, realistic dt >= 4ms
+      expect(norm.inkStrokes.first.points, hasLength(2));
+      expect(
+        norm.inkStrokes.first.points[1].t - norm.inkStrokes.first.points[0].t,
+        greaterThanOrEqualTo(4),
+      );
+      // Single-point dot preserved as 2-point micro-stroke with >= 60ms pen-up gap
+      expect(norm.inkStrokes[1].points, hasLength(2));
+      expect(
+        norm.inkStrokes[1].points.first.t - norm.inkStrokes.first.points.last.t,
+        greaterThanOrEqualTo(60),
+      );
+    });
+
+    test('postProcessOcrLine collapses spurious CJK spaces while preserving English spaces', () {
+      expect(
+        OcrService.postProcessOcrLine('  分 布 式   共 识  与 Flash Attention 原理  '),
+        '分布式共识与 Flash Attention 原理',
       );
     });
   });

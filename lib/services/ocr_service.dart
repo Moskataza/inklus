@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -189,16 +190,20 @@ class OcrService {
       return _recognizeFallback(strokes, sheetSize: sheetSize);
     }
 
-    // Convertir nuestros Stroke al formato Ink de ML Kit.
-    final inkStrokes = _convertToInkStrokes(strokes);
-    final inkData = ink.Ink()..strokes = inkStrokes;
+    final bounds = _estimateTextBounds(strokes);
+    final norm = normalizeStrokesForWritingArea(
+      strokes,
+      bounds: bounds,
+    );
+    if (norm.inkStrokes.isEmpty) {
+      return const OcrResult(text: '', blocks: []);
+    }
 
-    // Contexto de reconocimiento: usa el tamaño de la hoja como área
-    // de escritura para mejorar la precisión.
+    final inkData = ink.Ink()..strokes = norm.inkStrokes;
     final context = ink.DigitalInkRecognitionContext(
       writingArea: ink.WritingArea(
-        width: sheetSize.width,
-        height: sheetSize.height,
+        width: norm.writingArea.width,
+        height: norm.writingArea.height,
       ),
     );
 
@@ -217,17 +222,11 @@ class OcrService {
       }
 
       // El mejor candidato (mayor score).
-      final best = candidates.first;
-      final text = best.text;
+      final text = postProcessOcrLine(candidates.first.text);
 
       if (text.isEmpty) {
         return const OcrResult(text: '', blocks: []);
       }
-
-      // Para la tinta vectorial, no tenemos bounding boxes precisos
-      // por bloque de texto (ML Kit solo devuelve el texto completo).
-      // Estimamos la posición basándonos en los puntos de los trazos.
-      final bounds = _estimateTextBounds(strokes);
 
       final blocks = [
         OcrBlock(
@@ -285,30 +284,82 @@ class OcrService {
       );
     }
 
-    final context = ink.DigitalInkRecognitionContext(
-      writingArea: ink.WritingArea(
-        width: sheetSize.width,
-        height: sheetSize.height,
-      ),
-    );
     final recognizer = ink.DigitalInkRecognizer(languageCode: lang);
+
+    // Estimate median line height for paragraph-continuity preContext chaining.
+    final sortedHeights = [
+      for (final l in analysis.lines) math.max(l.bounds.height, l.averageHeight),
+    ]..sort();
+    final medianLineHeight = sortedHeights.isEmpty
+        ? 28.0
+        : sortedHeights[sortedHeights.length ~/ 2];
 
     try {
       final recognizedLines = <String>[];
       final blocks = <OcrBlock>[];
+      InkLineCluster? prevLine;
 
       for (final line in analysis.lines) {
-        final inkStrokes = _convertToInkStrokes(line.strokes);
-        if (inkStrokes.isEmpty) continue;
+        final norm = normalizeStrokesForWritingArea(
+          line.strokes,
+          bounds: line.bounds,
+          charScale: math.max(18.0, line.averageHeight),
+        );
+        if (norm.inkStrokes.isEmpty) continue;
 
-        final inkData = ink.Ink()..strokes = inkStrokes;
+        // Chain up to 20 trailing chars from the previous line when vertically
+        // continuous in the same column (activates ML Kit's internal LM).
+        var preContext = '';
+        if (prevLine != null &&
+            recognizedLines.isNotEmpty &&
+            !line.emphasis.contains(InkEmphasisKind.heading)) {
+          final verticalGap = line.bounds.top - prevLine.bounds.bottom;
+          final sameColumn = line.bounds.left <= prevLine.bounds.right + 40.0 &&
+              line.bounds.right >= prevLine.bounds.left - 40.0;
+          if (sameColumn &&
+              verticalGap >= -medianLineHeight * 0.5 &&
+              verticalGap <= medianLineHeight * 1.8) {
+            final prevText = recognizedLines.last;
+            preContext = prevText.length > 20
+                ? prevText.substring(prevText.length - 20)
+                : prevText;
+          }
+        }
+
+        final context = ink.DigitalInkRecognitionContext(
+          preContext: preContext,
+          writingArea: ink.WritingArea(
+            width: norm.writingArea.width,
+            height: norm.writingArea.height,
+          ),
+        );
+
+        final inkData = ink.Ink()..strokes = norm.inkStrokes;
         final candidates = await recognizer.recognize(
           inkData,
           context: context,
         );
-        if (candidates.isEmpty) continue;
 
-        final lineText = candidates.first.text.trim();
+        var lineText = candidates.isEmpty
+            ? ''
+            : postProcessOcrLine(candidates.first.text);
+
+        // Bitmap second opinion when a substantial ink line yields empty or
+        // low-signal garbage output.
+        if (_looksLikeLowSignalLine(lineText, line.strokes.length)) {
+          try {
+            final bmp = await _recognizeFallback(
+              line.strokes,
+              sheetSize: sheetSize,
+            );
+            final bmpText = postProcessOcrLine(bmp.text.replaceAll('\n', ' '));
+            if (bmpText.isNotEmpty &&
+                !_looksLikeLowSignalLine(bmpText, line.strokes.length)) {
+              lineText = bmpText;
+            }
+          } catch (_) {}
+        }
+
         if (lineText.isEmpty) continue;
 
         recognizedLines.add(lineText);
@@ -320,6 +371,7 @@ class OcrService {
           height: line.bounds.height,
           emphasis: line.emphasis,
         ));
+        prevLine = line;
       }
 
       return OcrResult(
@@ -414,65 +466,195 @@ class OcrService {
     ImageService? imageService,
     String? languageCode,
   }) async {
+    OcrResult? inkResult;
     // Si hay trazos vectoriales, intentar reconocimiento de tinta por líneas.
     if (page.strokes.isNotEmpty) {
       try {
-        final inkResult = await recognizePageInk(
+        final res = await recognizePageInk(
           page,
           sheetSize: sheetSize,
           languageCode: languageCode,
         );
-        // Si la tinta devolvió texto, usarlo.
-        if (!inkResult.isEmpty) return inkResult;
+        if (!res.isEmpty) inkResult = res;
       } catch (e) {
         debugPrint('OcrService.recognizeSmart (ink): $e');
-        // Continuar con fallback.
       }
     }
 
-    // Fallback: bitmap (captura también texto impreso e imágenes).
-    return recognizeText(
+    // Si solo hay tinta (sin imágenes incrustadas) y obtuvo resultado, devolverlo.
+    if (inkResult != null && page.images.isEmpty) {
+      return inkResult;
+    }
+
+    // Fallback o fusión híbrida para páginas con imágenes/capturas + anotaciones.
+    final bitmapResult = await recognizeText(
       page,
       sheetSize: sheetSize,
       imageCache: imageCache,
       imageService: imageService,
     );
+
+    if (inkResult == null) return bitmapResult;
+    if (bitmapResult.isEmpty) return inkResult;
+
+    // Fusionar bloques impresos que no estén duplicados en la tinta reconocida.
+    final seenLower = {
+      for (final b in inkResult.blocks) b.text.trim().toLowerCase(),
+    };
+    final mergedBlocks = <OcrBlock>[...inkResult.blocks];
+    for (final b in bitmapResult.blocks) {
+      final cleaned = postProcessOcrLine(b.text);
+      if (cleaned.isEmpty) continue;
+      final lower = cleaned.toLowerCase();
+      if (seenLower.any((s) => s.contains(lower) || lower.contains(s))) {
+        continue;
+      }
+      seenLower.add(lower);
+      mergedBlocks.add(OcrBlock(
+        text: cleaned,
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        emphasis: b.emphasis,
+      ));
+    }
+    mergedBlocks.sort((a, b) {
+      final cmp = a.y.compareTo(b.y);
+      return cmp != 0 ? cmp : a.x.compareTo(b.x);
+    });
+    return OcrResult(
+      text: mergedBlocks.map((b) => b.text).join('\n'),
+      blocks: mergedBlocks,
+      hasDiagram: inkResult.hasDiagram || page.images.isNotEmpty,
+    );
   }
 
   // -------------------------------------------------------------------------
-  // Helpers de conversión
+  // Helpers de conversión, normalización y post-procesamiento
   // -------------------------------------------------------------------------
 
-  /// Convierte nuestros [Stroke] al formato `ink.Stroke` de ML Kit.
-  ///
-  /// Sintetiza timestamps crecientes (1ms por punto) ya que nuestro modelo
-  /// no almacena tiempo. El orden de los puntos preserva la secuencia
-  /// temporal del trazo original.
-  static List<ink.Stroke> _convertToInkStrokes(List<Stroke> strokes) {
+  /// Normalizes strokes into a tight `(0, 0)`-origin single-line `WritingArea`
+  /// with arc-length-proportional synthetic timestamps (matching ML Kit's
+  /// training distribution: ~60–240 Hz stylus timing and tight line height).
+  @visibleForTesting
+  static ({List<ink.Stroke> inkStrokes, ui.Size writingArea})
+      normalizeStrokesForWritingArea(
+    List<Stroke> strokes, {
+    required ui.Rect bounds,
+    double charScale = 24.0,
+  }) {
+    final effectiveScale = math.max(16.0, charScale);
+    final lineHeight = math.max(bounds.height, effectiveScale * 1.2);
+    final pad = math.max(8.0, lineHeight * 0.25);
+    final originX = bounds.left - pad;
+    final originY = bounds.top - pad;
+    final areaW = math.max(bounds.width + 2 * pad, effectiveScale * 2.0);
+    final areaH = math.max(lineHeight + 2 * pad, effectiveScale * 1.6);
+
     final result = <ink.Stroke>[];
-    var baseTime = 0; // timestamp base creciente entre trazos.
+    var currentTimeMs = 0;
+    double? lastEndX;
+    double? lastEndY;
 
     for (final stroke in strokes) {
+      if (stroke.points.isEmpty) continue;
+
+      // Inter-stroke pen-up gap scaled by travel distance (60ms within a
+      // character, up to 180ms between words).
+      if (lastEndX != null && lastEndY != null) {
+        final first = stroke.points.first;
+        final dx = first.x - lastEndX;
+        final dy = first.y - lastEndY;
+        final jump = math.sqrt(dx * dx + dy * dy);
+        final gapMs = (60 + (jump / effectiveScale) * 45).round().clamp(60, 180);
+        currentTimeMs += gapMs;
+      }
+
       final inkPoints = <ink.StrokePoint>[];
-      for (var i = 0; i < stroke.points.length; i++) {
-        final p = stroke.points[i];
-        // Timestamp sintético: 1ms por punto, con 50ms entre trazos.
-        final t = baseTime + i;
+      double? prevX;
+      double? prevY;
+
+      for (final p in stroke.points) {
+        final nx = p.x - originX;
+        final ny = p.y - originY;
+        if (prevX != null && prevY != null) {
+          final dx = nx - prevX;
+          final dy = ny - prevY;
+          final dist = math.sqrt(dx * dx + dy * dy);
+          // Skip exact duplicate consecutive samples.
+          if (dist < 0.05) continue;
+          final dt = ((dist / (0.15 * effectiveScale)) * 10.0)
+              .round()
+              .clamp(4, 25);
+          currentTimeMs += dt;
+        }
+        inkPoints.add(ink.StrokePoint(x: nx, y: ny, t: currentTimeMs));
+        prevX = nx;
+        prevY = ny;
+      }
+
+      // Preserve single-point dots ('.', 'i' dot, Chinese '丶') as a tiny
+      // 2-point micro-stroke so recognizers never discard 0-duration taps.
+      if (inkPoints.length == 1) {
+        final only = inkPoints.first;
+        currentTimeMs += 10;
         inkPoints.add(ink.StrokePoint(
-          x: p.x,
-          y: p.y,
-          t: t,
+          x: only.x + 0.1,
+          y: only.y + 0.1,
+          t: currentTimeMs,
         ));
       }
+
       if (inkPoints.isNotEmpty) {
-        final inkStroke = ink.Stroke()..points = inkPoints;
-        result.add(inkStroke);
+        result.add(ink.Stroke()..points = inkPoints);
+        lastEndX = stroke.points.last.x;
+        lastEndY = stroke.points.last.y;
       }
-      // Siguiente trazo empieza con un gap de 50ms.
-      baseTime += stroke.points.length + 50;
     }
 
-    return result;
+    return (
+      inkStrokes: result,
+      writingArea: ui.Size(areaW, areaH),
+    );
+  }
+
+  /// Cleans mixed Chinese + English OCR output by collapsing spurious spaces
+  /// inserted between adjacent CJK characters while keeping Latin word spacing.
+  @visibleForTesting
+  static String postProcessOcrLine(String raw) {
+    var text = raw.trim().replaceAll(RegExp(r'[ \t]+'), ' ');
+    if (text.isEmpty) return '';
+    // Collapse spaces between CJK characters (including CJK punctuation).
+    final cjkSpaceRe = RegExp(
+      r'([\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF00-\uFFEF])\s+(?=[\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF00-\uFFEF])',
+    );
+    text = text.replaceAllMapped(cjkSpaceRe, (m) => m.group(1)!);
+    return text.trim();
+  }
+
+  static bool _looksLikeLowSignalLine(String text, int strokeCount) {
+    if (strokeCount < 6) return false;
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return true;
+    var nonWs = 0;
+    var valid = 0;
+    for (final rune in trimmed.runes) {
+      if (rune == 0x20 || rune == 0x09 || rune == 0x0A || rune == 0x0D) {
+        continue;
+      }
+      nonWs++;
+      final isCjk = (rune >= 0x4E00 && rune <= 0x9FFF) ||
+          (rune >= 0x3400 && rune <= 0x4DBF);
+      final isLatinOrDigit = (rune >= 0x41 && rune <= 0x5A) ||
+          (rune >= 0x61 && rune <= 0x7A) ||
+          (rune >= 0x30 && rune <= 0x39);
+      if (isCjk || isLatinOrDigit) valid++;
+    }
+    if (nonWs == 0 || valid == 0) return true;
+    if (valid / nonWs < 0.40) return true;
+    if (strokeCount >= 20 && valid <= 1) return true;
+    return false;
   }
 
   /// Estima los límites del texto basándose en los puntos de los trazos.
