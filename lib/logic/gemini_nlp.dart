@@ -773,6 +773,7 @@ abstract final class GeminiNlpEngine {
 
   static String? _extractManualTopicFromTag(String rawTag) {
     final trimmed = rawTag.trim();
+    if (trimmed.isEmpty) return null;
     final lower = trimmed.toLowerCase();
     if (lower.startsWith('topic:')) {
       final name = trimmed.substring(6).trim();
@@ -782,7 +783,9 @@ abstract final class GeminiNlpEngine {
       final name = trimmed.substring(4).trim();
       return name.isEmpty ? null : name;
     }
-    return null;
+    // Accept plain user tags (e.g. '算法', '数学', 'Work') as manual topics too.
+    if (trimmed.startsWith('_') || lower.startsWith('sys:')) return null;
+    return trimmed;
   }
 
   static Map<String, String> _resolveSafeParents(

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import 'dart:ui' show Locale;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inklus/logic/ink_segmentation.dart';
 import 'package:inklus/models/image_item.dart';
@@ -166,6 +168,48 @@ void main() {
       final analysis = InkSegmenter.analyzePage(page);
       expect(analysis.lines, hasLength(1));
       expect(analysis.lines.first.strokes, hasLength(3));
+    });
+
+    test('preserves chronological stroke order inside a multi-stroke Chinese character and keeps horizontal strokes on one line', () {
+      // Simulate Chinese '三' + '中' with thin horizontal strokes (height 2px)
+      // whose inner strokes start at different X positions.
+      final page = _makePage([
+        // '三': three horizontal strokes stacked vertically (y = 100, 112, 124)
+        _lineStroke(id: 's1_top', x1: 54, y1: 100, x2: 74, y2: 101),
+        _lineStroke(id: 's2_mid', x1: 56, y1: 112, x2: 72, y2: 113),
+        _lineStroke(id: 's3_bot', x1: 50, y1: 124, x2: 78, y2: 125),
+        // '中': stroke 1 left vertical (x=100), stroke 2 top-right (x=100..124),
+        // stroke 3 bottom (x=102..122), stroke 4 center vertical (x=112)
+        _lineStroke(id: 'z1_left', x1: 100, y1: 104, x2: 100, y2: 120),
+        _lineStroke(id: 'z2_topRight', x1: 100, y1: 104, x2: 124, y2: 120),
+        _lineStroke(id: 'z3_bot', x1: 102, y1: 120, x2: 122, y2: 120),
+        _lineStroke(id: 'z4_mid', x1: 112, y1: 96, x2: 112, y2: 132),
+      ]);
+
+      final analysis = InkSegmenter.analyzePage(page);
+      expect(analysis.lines, hasLength(1));
+      // Original stroke order within '三' and within '中' must be preserved!
+      expect(
+        analysis.lines.first.strokes.map((s) => s.id).toList(),
+        ['s1_top', 's2_mid', 's3_bot', 'z1_left', 'z2_topRight', 'z3_bot', 'z4_mid'],
+      );
+    });
+  });
+
+  group('OcrService.resolveLanguageCode', () {
+    test('picks zh-Hani when Chinese is in preferred OS locales even if primary is en', () {
+      expect(
+        OcrService.resolveLanguageCode(
+          preferredLocales: const [Locale('en', 'US'), Locale('zh', 'CN')],
+        ),
+        'zh-Hani',
+      );
+      expect(
+        OcrService.resolveLanguageCode(
+          preferredLocales: const [Locale('en', 'US'), Locale('es', 'ES')],
+        ),
+        'en',
+      );
     });
   });
 

@@ -304,6 +304,57 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _indexNoteOcrForGemini(Note note) async {
+    await _search.indexNote(widget.notebookId, note);
+    if (!OcrService.isSupported || !note.isInk) return;
+    try {
+      final dirtyPages = await _search.pagesNeedingOcr(note);
+      for (final page in dirtyPages) {
+        try {
+          final res = await OcrService.recognizePageInk(
+            page,
+            sheetSize: page.template.sheetSize,
+          );
+          final inkHash = SearchService.inkFingerprint(page);
+          await _search.setHandwriting(
+            note.id,
+            page.id,
+            res.text,
+            inkHash: inkHash,
+          );
+          final headings = <String>[];
+          final highlightedLines = <String>[];
+          for (final b in res.blocks) {
+            final text = b.text.trim();
+            if (text.isEmpty) continue;
+            if (b.emphasis.contains(InkEmphasisKind.heading)) {
+              headings.add(text);
+            }
+            if (b.emphasis.contains(InkEmphasisKind.highlighted) ||
+                b.emphasis.contains(InkEmphasisKind.accented) ||
+                b.emphasis.contains(InkEmphasisKind.boxed)) {
+              highlightedLines.add(text);
+            }
+          }
+          await GeminiIndexStore.instance.savePageMeta(
+            GeminiPageMeta(
+              noteId: note.id,
+              pageId: page.id,
+              headings: headings,
+              highlightedLines: highlightedLines,
+              hasDiagram: res.hasDiagram,
+              inkHash: inkHash.toRadixString(16),
+            ),
+          );
+        } catch (e) {
+          debugPrint('HomeScreen: OCR página ${page.id} falló: $e');
+        }
+      }
+    } catch (e) {
+      debugPrint('HomeScreen: OCR espejo falló: $e');
+    }
+  }
+
   /// Sincroniza `.inklus` + espejos legibles (PDF, Google Docs por destino
   /// NotebookLM y `manifest.json`). Si [awaitUpload] es false, renderiza el
   /// PDF antes de salir y ejecuta OCR/subida en segundo plano.
@@ -311,25 +362,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     bool promptForConsent = false,
     bool awaitUpload = true,
   }) async {
-    if (!_syncService.isSignedIn) return;
-    final metas = await _storage.loadIndex();
-    final meta = metas.where((m) => m.id == widget.notebookId).firstOrNull;
-    if (!promptForConsent && (meta == null || !meta.isSyncEnabled)) {
+    final note = _controller.note;
+    if (!_syncService.isSignedIn) {
       unawaited(
-        GeminiMirrorService.syncLightIndexToDrive(
-          storage: _storage,
-          search: _search,
-          store: GeminiIndexStore.instance,
-          driveSync: _syncService,
-        ).catchError((Object e) {
-          debugPrint('HomeScreen: sync índice Gemini falló: $e');
-          return 0;
+        _indexNoteOcrForGemini(note).catchError((Object e) {
+          debugPrint('HomeScreen: indexación local Gemini falló: $e');
         }),
       );
       return;
     }
+    final metas = await _storage.loadIndex();
+    final meta = metas.where((m) => m.id == widget.notebookId).firstOrNull;
+    if (!promptForConsent && (meta == null || !meta.isSyncEnabled)) {
+      unawaited(() async {
+        try {
+          await _indexNoteOcrForGemini(note);
+          await GeminiMirrorService.syncLightIndexToDrive(
+            storage: _storage,
+            search: _search,
+            store: GeminiIndexStore.instance,
+            driveSync: _syncService,
+          );
+        } catch (e) {
+          debugPrint('HomeScreen: sync índice Gemini falló: $e');
+        }
+      }());
+      return;
+    }
 
-    final note = _controller.note;
     final effectiveMeta = meta ??
         NotebookMeta(
           id: widget.notebookId,
@@ -354,55 +414,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     Future<void> upload() async {
-      await _search.indexNote(widget.notebookId, note);
-      if (OcrService.isSupported && note.isInk) {
-        try {
-          final dirtyPages = await _search.pagesNeedingOcr(note);
-          for (final page in dirtyPages) {
-            try {
-              final res = await OcrService.recognizePageInk(
-                page,
-                sheetSize: page.template.sheetSize,
-              );
-              final inkHash = SearchService.inkFingerprint(page);
-              await _search.setHandwriting(
-                note.id,
-                page.id,
-                res.text,
-                inkHash: inkHash,
-              );
-              final headings = <String>[];
-              final highlightedLines = <String>[];
-              for (final b in res.blocks) {
-                final text = b.text.trim();
-                if (text.isEmpty) continue;
-                if (b.emphasis.contains(InkEmphasisKind.heading)) {
-                  headings.add(text);
-                }
-                if (b.emphasis.contains(InkEmphasisKind.highlighted) ||
-                    b.emphasis.contains(InkEmphasisKind.accented) ||
-                    b.emphasis.contains(InkEmphasisKind.boxed)) {
-                  highlightedLines.add(text);
-                }
-              }
-              await GeminiIndexStore.instance.savePageMeta(
-                GeminiPageMeta(
-                  noteId: note.id,
-                  pageId: page.id,
-                  headings: headings,
-                  highlightedLines: highlightedLines,
-                  hasDiagram: res.hasDiagram,
-                  inkHash: inkHash.toRadixString(16),
-                ),
-              );
-            } catch (e) {
-              debugPrint('HomeScreen: OCR página ${page.id} falló: $e');
-            }
-          }
-        } catch (e) {
-          debugPrint('HomeScreen: OCR espejo falló: $e');
-        }
-      }
+      await _indexNoteOcrForGemini(note);
 
       List<ReadableMirrorFile> targetDocs = const [];
       try {

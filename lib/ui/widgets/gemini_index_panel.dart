@@ -118,14 +118,25 @@ class GeminiIndexPanel extends StatefulWidget {
     final signals = <NoteTextSignal>[];
 
     for (final meta in metas) {
-      final nb = await storage.loadNotebook(meta.id);
+      Notebook? nb;
+      try {
+        nb = await storage.loadNotebook(meta.id);
+      } catch (e) {
+        debugPrint('GeminiIndexPanel.loadSnapshot: skip ${meta.id}: $e');
+        continue;
+      }
       if (nb == null) continue;
 
       var notebookPages = 0;
       for (final note in nb.notes) {
         notebookPages += note.pages.length;
 
-        final ocrByPage = await search.handwritingForNote(note.id);
+        Map<String, String> ocrByPage = const {};
+        try {
+          ocrByPage = await search.handwritingForNote(note.id);
+        } catch (e) {
+          debugPrint('GeminiIndexPanel.loadSnapshot: ocr ${note.id}: $e');
+        }
         final ocrParts = <String>[];
         final seenPageIds = <String>{};
         for (final page in note.pages) {
@@ -414,15 +425,28 @@ class GeminiIndexPanelState extends State<GeminiIndexPanel> {
     if (_rebuilding) return;
     setState(() {
       _rebuilding = true;
-      _syncSubtitle = 'inklus_kataza/Gemini/ · 正在重建索引...';
+      _syncSubtitle = 'inklus_kataza/Gemini/ · 正在扫描 OCR 并重建索引...';
     });
+    String? rebuildError;
     try {
       await widget.onRebuildMirror?.call();
+    } catch (e, st) {
+      debugPrint('GeminiIndexPanel._triggerRebuild: $e\n$st');
+      rebuildError = '$e';
+    }
+    try {
       await _loadData();
       if (!mounted) return;
-      setState(() {
-        _syncSubtitle = 'inklus_kataza/Gemini/ · 刚刚已同步';
-      });
+      if (rebuildError != null) {
+        setState(() {
+          _syncSubtitle = '本地索引已刷新 · 云端同步异常';
+        });
+        _showFeedback('本地索引已更新，云端同步失败：$rebuildError');
+      } else {
+        setState(() {
+          _syncSubtitle = 'inklus_kataza/Gemini/ · 刚刚已同步';
+        });
+      }
     } finally {
       if (mounted) {
         setState(() => _rebuilding = false);
@@ -1261,6 +1285,14 @@ class _NoteIndexRow extends StatelessWidget {
     final colors = context.colors;
     final manualTopics = insights?.manualTopics ?? const <String>[];
     final autoTopics = insights?.autoTopics ?? const <String>[];
+    final shownLower = {
+      for (final t in manualTopics) t.toLowerCase(),
+      for (final t in autoTopics) t.toLowerCase(),
+    };
+    final extraKeywords = [
+      for (final kw in insights?.keywords ?? const <String>[])
+        if (!shownLower.contains(kw.toLowerCase())) kw,
+    ].take(3).toList();
     final summary = insights?.summary ?? '';
 
     final content = Row(
@@ -1331,7 +1363,9 @@ class _NoteIndexRow extends StatelessWidget {
                   ),
                 ],
               ),
-              if (manualTopics.isNotEmpty || autoTopics.isNotEmpty) ...[
+              if (manualTopics.isNotEmpty ||
+                  autoTopics.isNotEmpty ||
+                  extraKeywords.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 6,
@@ -1341,6 +1375,8 @@ class _NoteIndexRow extends StatelessWidget {
                       _ClassificationChip(label: 'topic:$tag', isManual: true),
                     for (final tag in autoTopics)
                       _ClassificationChip(label: 'NLP:$tag', isManual: false),
+                    for (final kw in extraKeywords)
+                      _ClassificationChip(label: '#$kw', isManual: false),
                   ],
                 ),
               ],

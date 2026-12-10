@@ -94,10 +94,11 @@ class InkSegmenter {
 
     final highlightRects = <Rect>[];
     final boxShapeRects = <Rect>[];
-    final textStrokes = <Stroke>[];
+    final textStrokes = <_IndexedStroke>[];
     var diagramStrokeCount = 0;
 
-    for (final stroke in page.strokes) {
+    for (var idx = 0; idx < page.strokes.length; idx++) {
+      final stroke = page.strokes[idx];
       if (stroke.points.isEmpty) continue;
       if (_nonDrawingTools.contains(stroke.tool)) continue;
 
@@ -125,7 +126,7 @@ class InkSegmenter {
         continue;
       }
 
-      textStrokes.add(stroke);
+      textStrokes.add(_IndexedStroke(stroke, idx, pb));
     }
 
     final hasDiagram = diagramStrokeCount >= 2 || page.images.isNotEmpty;
@@ -139,31 +140,33 @@ class InkSegmenter {
       );
     }
 
-    // Compute median stroke height to scale vertical line-grouping tolerance.
+    // Use 75th-percentile stroke height with a floor of 18.0 so thin
+    // horizontal strokes (e.g. Chinese '一' / dots '丶') do not collapse
+    // vertical tolerance and split multi-part characters into separate lines,
+    // while wide cursive strokes do not inflate vertical gap across lines.
     final strokeHeights = [
-      for (final s in textStrokes) math.max(s.pointBounds.height, s.size),
+      for (final item in textStrokes)
+        math.max(item.bounds.height, item.stroke.size),
     ]..sort();
-    final medianStrokeHeight = _median(strokeHeights);
-    final maxVerticalGap = 0.45 * (medianStrokeHeight > 0 ? medianStrokeHeight : 16.0);
+    final charScale = math.max(18.0, _percentile(strokeHeights, 0.75));
+    final maxVerticalGap = 0.50 * charScale;
 
-    // Sort strokes by vertical center, then left edge.
-    final sortedByY = List<Stroke>.of(textStrokes)
+    // Sort strokes by vertical center, then original writing order.
+    final sortedByY = List<_IndexedStroke>.of(textStrokes)
       ..sort((a, b) {
-        final aBounds = a.pointBounds;
-        final bBounds = b.pointBounds;
-        final aCy = (aBounds.top + aBounds.bottom) * 0.5;
-        final bCy = (bBounds.top + bBounds.bottom) * 0.5;
+        final aCy = (a.bounds.top + a.bounds.bottom) * 0.5;
+        final bCy = (b.bounds.top + b.bounds.bottom) * 0.5;
         final cmp = aCy.compareTo(bCy);
         if (cmp != 0) return cmp;
-        return aBounds.left.compareTo(bBounds.left);
+        return a.originalIndex.compareTo(b.originalIndex);
       });
 
     // Group strokes into horizontal rows.
     final rawRows = <_RawRow>[];
-    for (final stroke in sortedByY) {
-      final pb = stroke.pointBounds;
+    for (final item in sortedByY) {
+      final pb = item.bounds;
       if (rawRows.isEmpty) {
-        rawRows.add(_RawRow(stroke, pb));
+        rawRows.add(_RawRow(item, pb));
         continue;
       }
 
@@ -171,33 +174,73 @@ class InkSegmenter {
       final overlapsVertically =
           pb.top <= current.bottom && pb.bottom >= current.top;
       final verticalGap = pb.top - current.bottom;
+      final overlapsHorizontally =
+          pb.left <= current.right && pb.right >= current.left;
+      final allowedGap =
+          overlapsHorizontally ? math.max(maxVerticalGap, 12.0) : maxVerticalGap;
 
-      if (overlapsVertically || verticalGap <= maxVerticalGap) {
-        current.add(stroke, pb);
+      if (overlapsVertically || verticalGap <= allowedGap) {
+        current.add(item, pb);
       } else {
-        rawRows.add(_RawRow(stroke, pb));
+        rawRows.add(_RawRow(item, pb));
       }
     }
 
-    // Sort strokes within each row left-to-right and build preliminary line info.
+    // Within each row, group horizontally overlapping/adjacent strokes into
+    // character/word clusters so ML Kit Digital Ink receives authentic
+    // chronological stroke order inside every character, while separate
+    // clusters on the same line still read left-to-right.
+    final clusterGap = 0.35 * charScale;
     final preliminary = <_PrelimLine>[];
     for (final row in rawRows) {
-      row.strokes.sort((a, b) {
-        final cmp = a.pointBounds.left.compareTo(b.pointBounds.left);
-        if (cmp != 0) return cmp;
-        return a.pointBounds.top.compareTo(b.pointBounds.top);
-      });
+      final byLeft = List<_IndexedStroke>.of(row.items)
+        ..sort((a, b) {
+          final cmp = a.bounds.left.compareTo(b.bounds.left);
+          if (cmp != 0) return cmp;
+          return a.originalIndex.compareTo(b.originalIndex);
+        });
+
+      final clusters = <List<_IndexedStroke>>[];
+      var currentCluster = <_IndexedStroke>[];
+      var clusterRight = double.negativeInfinity;
+
+      for (final item in byLeft) {
+        if (currentCluster.isEmpty) {
+          currentCluster.add(item);
+          clusterRight = item.bounds.right;
+        } else if (item.bounds.left <= clusterRight + clusterGap) {
+          currentCluster.add(item);
+          if (item.bounds.right > clusterRight) {
+            clusterRight = item.bounds.right;
+          }
+        } else {
+          clusters.add(currentCluster);
+          currentCluster = [item];
+          clusterRight = item.bounds.right;
+        }
+      }
+      if (currentCluster.isNotEmpty) {
+        clusters.add(currentCluster);
+      }
+
+      final orderedStrokes = <Stroke>[];
+      for (final cluster in clusters) {
+        cluster.sort((a, b) => a.originalIndex.compareTo(b.originalIndex));
+        for (final item in cluster) {
+          orderedStrokes.add(item.stroke);
+        }
+      }
 
       var heightSum = 0.0;
-      for (final s in row.strokes) {
+      for (final s in orderedStrokes) {
         heightSum += math.max(s.pointBounds.height, s.size);
       }
-      final avgHeight = heightSum / row.strokes.length;
+      final avgHeight = heightSum / orderedStrokes.length;
       final bounds = Rect.fromLTRB(row.left, row.top, row.right, row.bottom);
       final effectiveHeight = math.max(bounds.height, avgHeight);
 
       preliminary.add(_PrelimLine(
-        strokes: List<Stroke>.unmodifiable(row.strokes),
+        strokes: List<Stroke>.unmodifiable(orderedStrokes),
         bounds: bounds,
         averageHeight: avgHeight,
         effectiveHeight: effectiveHeight,
@@ -272,6 +315,12 @@ class InkSegmenter {
     return (sorted[mid - 1] + sorted[mid]) * 0.5;
   }
 
+  static double _percentile(List<double> sorted, double p) {
+    if (sorted.isEmpty) return 0.0;
+    final idx = ((sorted.length - 1) * p).round().clamp(0, sorted.length - 1);
+    return sorted[idx];
+  }
+
   /// Ensures a non-zero area rect for overlap math on flat/dot lines.
   static Rect _nonZeroRect(Rect r) {
     final w = r.width < 1.0 ? 1.0 : r.width;
@@ -309,22 +358,30 @@ class InkSegmenter {
   }
 }
 
+class _IndexedStroke {
+  final Stroke stroke;
+  final int originalIndex;
+  final Rect bounds;
+
+  const _IndexedStroke(this.stroke, this.originalIndex, this.bounds);
+}
+
 class _RawRow {
-  final List<Stroke> strokes;
+  final List<_IndexedStroke> items;
   double left;
   double top;
   double right;
   double bottom;
 
-  _RawRow(Stroke first, Rect bounds)
-      : strokes = [first],
+  _RawRow(_IndexedStroke first, Rect bounds)
+      : items = [first],
         left = bounds.left,
         top = bounds.top,
         right = bounds.right,
         bottom = bounds.bottom;
 
-  void add(Stroke stroke, Rect bounds) {
-    strokes.add(stroke);
+  void add(_IndexedStroke item, Rect bounds) {
+    items.add(item);
     if (bounds.left < left) left = bounds.left;
     if (bounds.top < top) top = bounds.top;
     if (bounds.right > right) right = bounds.right;

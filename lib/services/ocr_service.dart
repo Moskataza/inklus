@@ -90,17 +90,33 @@ class OcrService {
 
   /// Resuelve el código BCP-47 para el modelo de tinta digital de ML Kit.
   ///
-  /// Usa [languageCode] explícito si no está vacío; si no, toma [locale] o el
-  /// locale del dispositivo. El chino (`zh`) se mapea a `zh-Hani`; si el idioma
-  /// viene vacío se usa `'en'`.
+  /// Usa [languageCode] explícito si no está vacío; si no, inspecciona [locale]
+  /// o la lista completa de idiomas preferidos del dispositivo
+  /// (`PlatformDispatcher.instance.locales`). Si el chino (`zh`) está entre los
+  /// idiomas preferidos, devuelve `'zh-Hani'` (que reconoce escritura mixta
+  /// chino + inglés + números); de lo contrario usa el idioma principal o `'en'`.
   static String resolveLanguageCode({
     String? languageCode,
     ui.Locale? locale,
+    List<ui.Locale>? preferredLocales,
   }) {
     final explicit = languageCode?.trim();
     if (explicit != null && explicit.isNotEmpty) return explicit;
-    final loc = locale ?? ui.PlatformDispatcher.instance.locale;
-    final lang = loc.languageCode.trim().toLowerCase();
+    if (locale != null) {
+      final lang = locale.languageCode.trim().toLowerCase();
+      if (lang == 'zh') return 'zh-Hani';
+      return lang.isNotEmpty ? lang : 'en';
+    }
+    final locales = preferredLocales ?? ui.PlatformDispatcher.instance.locales;
+    for (final loc in locales) {
+      if (loc.languageCode.trim().toLowerCase() == 'zh') {
+        return 'zh-Hani';
+      }
+    }
+    final primary = locales.isNotEmpty
+        ? locales.first
+        : ui.PlatformDispatcher.instance.locale;
+    final lang = primary.languageCode.trim().toLowerCase();
     if (lang == 'zh') return 'zh-Hani';
     return lang.isNotEmpty ? lang : 'en';
   }

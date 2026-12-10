@@ -144,6 +144,26 @@ normal body mention of matrix
       );
     });
 
+    test('plain user tags without topic:/nlm: prefix are also treated as manual topics', () {
+      final note = NoteTextSignal(
+        noteId: 'n_plain',
+        noteTitle: '动态规划',
+        notebookId: 'nb1',
+        notebookTitle: '算法笔记',
+        updatedAt: now,
+        manualTags: const ['算法', '面试复习'],
+      );
+      final result = GeminiNlpEngine.analyzeCorpus([note]);
+      expect(
+        result.insightsByNoteId['n_plain']!.manualTopics,
+        unorderedEquals(['算法', '面试复习']),
+      );
+      expect(
+        result.topics.map((t) => t.id),
+        containsAll(['manual:算法', 'manual:面试复习']),
+      );
+    });
+
     test('manual topic:/nlm: tags take priority and muting hides auto-topics while keeping them restorable', () {
       final notes = [
         NoteTextSignal(

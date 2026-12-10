@@ -4,14 +4,18 @@ import '../models/note.dart';
 import '../models/page.dart' as models;
 
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../logic/ink_segmentation.dart';
 import '../services/drive_sync_service.dart';
 import '../services/gemini_index_store.dart';
 import '../services/gemini_mirror_service.dart';
 import '../services/import_service.dart';
+import '../services/notebooklm_mirror.dart';
+import '../services/ocr_service.dart';
 import '../services/search_service.dart';
 import '../services/storage_service.dart';
 import '../utils/date_utils.dart' as date_util;
@@ -70,6 +74,7 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
 
   /// Texto de búsqueda.
   String _searchQuery = '';
+  final TextEditingController _searchCtrl = TextEditingController();
 
   /// Criterio de ordenación.
   _SortBy _sortBy = _SortBy.updatedDesc;
@@ -174,6 +179,12 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
         if (p != null) _importIncoming(p);
       });
     }
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   static const _openChannel = MethodChannel('inklus/open');
@@ -613,7 +624,10 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
                       color: context.colors.outlineVariant,
                     ),
                     SizedBox(
-                      width: 430,
+                      width: math.min(
+                        430.0,
+                        MediaQuery.sizeOf(context).width * 0.40,
+                      ),
                       child: GeminiIndexPanel(
                         onClose: () => setState(() => _showGeminiPanel = false),
                         onRebuildMirror: _rebuildGeminiMirror,
@@ -660,6 +674,10 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
     void go(_Section s) => setState(() {
       _section = s;
       _activeFolder = null;
+      if (s == _Section.all && _searchQuery.isNotEmpty) {
+        _searchQuery = '';
+        _searchCtrl.clear();
+      }
     });
     return ListView(
       padding: const EdgeInsets.symmetric(vertical: Spacing.lg),
@@ -702,7 +720,17 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
             if (inDrawer) {
               _openGeminiSheet();
             } else {
-              setState(() => _showGeminiPanel = !_showGeminiPanel);
+              setState(() {
+                _showGeminiPanel = !_showGeminiPanel;
+                if (_showGeminiPanel &&
+                    _filteredMetas.isEmpty &&
+                    (_metas?.isNotEmpty ?? false)) {
+                  _searchQuery = '';
+                  _searchCtrl.clear();
+                  _activeFolder = null;
+                  _section = _Section.all;
+                }
+              });
             }
           },
         ),
@@ -737,6 +765,68 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
 
   /// Menú ⋮ (solo en pantallas estrechas; en tablet todo está en el lateral).
   Future<void> _rebuildGeminiMirror() async {
+    // Ensure un-indexed ink pages across all non-encrypted notebooks are OCR'd
+    // so NLP keywords, summaries, and topic clusters are populated on refresh.
+    if (OcrService.isSupported) {
+      final metas = await _storage.loadIndex();
+      for (final meta in metas) {
+        final nb = await _storage.loadNotebook(meta.id);
+        if (nb == null) continue;
+        for (final note in nb.notes) {
+          if (!note.isInk || NotebookLmMirrorBuilder.isNoteEncrypted(note.id)) {
+            continue;
+          }
+          try {
+            await SearchService.instance.indexNote(nb.id, note);
+            final dirtyPages = await SearchService.instance.pagesNeedingOcr(note);
+            for (final page in dirtyPages) {
+              try {
+                final res = await OcrService.recognizePageInk(
+                  page,
+                  sheetSize: page.template.sheetSize,
+                );
+                final inkHash = SearchService.inkFingerprint(page);
+                await SearchService.instance.setHandwriting(
+                  note.id,
+                  page.id,
+                  res.text,
+                  inkHash: inkHash,
+                );
+                final headings = <String>[];
+                final highlightedLines = <String>[];
+                for (final b in res.blocks) {
+                  final text = b.text.trim();
+                  if (text.isEmpty) continue;
+                  if (b.emphasis.contains(InkEmphasisKind.heading)) {
+                    headings.add(text);
+                  }
+                  if (b.emphasis.contains(InkEmphasisKind.highlighted) ||
+                      b.emphasis.contains(InkEmphasisKind.accented) ||
+                      b.emphasis.contains(InkEmphasisKind.boxed)) {
+                    highlightedLines.add(text);
+                  }
+                }
+                await GeminiIndexStore.instance.savePageMeta(
+                  GeminiPageMeta(
+                    noteId: note.id,
+                    pageId: page.id,
+                    headings: headings,
+                    highlightedLines: highlightedLines,
+                    hasDiagram: res.hasDiagram,
+                    inkHash: inkHash.toRadixString(16),
+                  ),
+                );
+              } catch (e) {
+                debugPrint('NotebookLibrary: OCR página ${page.id} falló: $e');
+              }
+            }
+          } catch (e) {
+            debugPrint('NotebookLibrary: OCR nota ${note.id} falló: $e');
+          }
+        }
+      }
+    }
+
     final artifacts = await GeminiMirrorService.buildAllMirrorArtifacts(
       storage: _storage,
       search: SearchService.instance,
@@ -839,6 +929,7 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
           ),
           const SizedBox(height: Spacing.lg),
           SearchBar(
+            controller: _searchCtrl,
             hintText: context.l10n.libSearchHint,
             leading: const Icon(Icons.search),
             elevation: const WidgetStatePropertyAll(0),
@@ -850,13 +941,27 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
             ),
             onChanged: (v) => setState(() => _searchQuery = v),
             trailing: [
+              if (_searchQuery.isNotEmpty)
+                IconButton(
+                  tooltip: context.l10n.libClearFilter,
+                  icon: const Icon(Icons.close),
+                  onPressed: () => setState(() {
+                    _searchQuery = '';
+                    _searchCtrl.clear();
+                  }),
+                ),
               Tooltip(
                 message: context.l10n.libSearchInNotes,
-                child: TextButton.icon(
-                  icon: const Icon(Icons.manage_search),
-                  label: Text(context.l10n.libSearchContent),
-                  onPressed: _searchInContent,
-                ),
+                child: _showGeminiPanel
+                    ? IconButton(
+                        icon: const Icon(Icons.manage_search),
+                        onPressed: _searchInContent,
+                      )
+                    : TextButton.icon(
+                        icon: const Icon(Icons.manage_search),
+                        label: Text(context.l10n.libSearchContent),
+                        onPressed: _searchInContent,
+                      ),
               ),
             ],
           ),
@@ -958,7 +1063,16 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
           ? context.l10n.libNoResultsHint
           : context.l10n.libEmptyHint,
       actions: hasSearch
-          ? const []
+          ? [
+              OutlinedButton.icon(
+                onPressed: () => setState(() {
+                  _searchQuery = '';
+                  _searchCtrl.clear();
+                }),
+                icon: const Icon(Icons.close, size: 18),
+                label: Text(context.l10n.libClearFilter),
+              ),
+            ]
           : [
               FilledButton.icon(
                 onPressed: _createNotebook,
