@@ -9,7 +9,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../services/drive_sync_service.dart';
+import '../services/gemini_index_store.dart';
+import '../services/gemini_mirror_service.dart';
 import '../services/import_service.dart';
+import '../services/search_service.dart';
 import '../services/storage_service.dart';
 import '../utils/date_utils.dart' as date_util;
 import 'note_list_screen.dart';
@@ -27,6 +30,7 @@ import 'study/migrate_screen.dart';
 import 'study/open_note.dart';
 import '../services/study/study_import.dart';
 import 'widgets/search_sheet.dart';
+import 'widgets/gemini_index_panel.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -78,6 +82,7 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
 
   /// Vista en cuadrícula (portadas) o lista (compacta). Se recuerda.
   bool _listView = false;
+  bool _showGeminiPanel = false;
   static const _prefListView = 'library_list_view';
 
   Future<void> _loadViewPref() async {
@@ -602,6 +607,20 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
                     color: context.colors.outlineVariant,
                   ),
                   Expanded(child: content),
+                  if (_showGeminiPanel) ...[
+                    VerticalDivider(
+                      width: 1,
+                      color: context.colors.outlineVariant,
+                    ),
+                    SizedBox(
+                      width: 430,
+                      child: GeminiIndexPanel(
+                        onClose: () => setState(() => _showGeminiPanel = false),
+                        onRebuildMirror: _rebuildGeminiMirror,
+                        isSyncSignedIn: DriveSyncService.instance.isSignedIn,
+                      ),
+                    ),
+                  ],
                 ],
               )
             : content,
@@ -675,6 +694,18 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
           _activeFolder != null,
           _showSmartFolders,
         ),
+        tile(
+          Icons.hub_outlined,
+          'Gemini 索引',
+          _showGeminiPanel && !inDrawer,
+          () {
+            if (inDrawer) {
+              _openGeminiSheet();
+            } else {
+              setState(() => _showGeminiPanel = !_showGeminiPanel);
+            }
+          },
+        ),
         tile(Icons.storefront_outlined, context.l10n.marketTitle, false, () {
           Navigator.of(
             context,
@@ -705,6 +736,39 @@ class _NotebookLibraryScreenState extends State<NotebookLibraryScreen> {
   }
 
   /// Menú ⋮ (solo en pantallas estrechas; en tablet todo está en el lateral).
+  Future<void> _rebuildGeminiMirror() async {
+    final artifacts = await GeminiMirrorService.buildAllMirrorArtifacts(
+      storage: _storage,
+      search: SearchService.instance,
+      store: GeminiIndexStore.instance,
+      includePdfs: DriveSyncService.instance.isSignedIn,
+    );
+    if (DriveSyncService.instance.isSignedIn && artifacts.isNotEmpty) {
+      await DriveSyncService.instance.syncGeminiMirror(artifacts: artifacts);
+    }
+  }
+
+  void _openGeminiSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetCtx) => FractionallySizedBox(
+        heightFactor: 0.88,
+        child: ClipRRect(
+          borderRadius: const BorderRadius.vertical(
+            top: Radius.circular(Radii.xl),
+          ),
+          child: GeminiIndexPanel(
+            onClose: () => Navigator.of(sheetCtx).pop(),
+            onRebuildMirror: _rebuildGeminiMirror,
+            isSyncSignedIn: DriveSyncService.instance.isSignedIn,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _moreMenu() => MenuAnchor(
     menuChildren: [
       MenuItemButton(

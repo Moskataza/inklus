@@ -102,10 +102,11 @@ Future<void> writeJsonAtomic(
 /// Ejecuta tareas asíncronas de una en una (mutex simple basado en Futures).
 /// Evita que dos lecturas-modificación-escritura del mismo archivo se pisen.
 class SerialQueue {
-  Future<void> _tail = Future.value();
+  Future<void>? _tail;
 
   Future<T> run<T>(Future<T> Function() task) {
-    final result = _tail.then((_) => task());
+    final prev = _tail;
+    final result = prev == null ? task() : prev.then((_) => task());
     // La cola continúa aunque la tarea falle.
     _tail = result.then((_) {}, onError: (_) {});
     return result;

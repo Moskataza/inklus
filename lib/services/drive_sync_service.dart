@@ -17,6 +17,7 @@ import '../models/note.dart';
 import '../models/notebook.dart';
 import 'backup_crypto.dart';
 import 'desktop_oauth.dart';
+import 'gemini_mirror_service.dart';
 import 'inklus_format.dart';
 import 'notebooklm_mirror.dart';
 import 'storage_service.dart';
@@ -96,6 +97,9 @@ class DriveSyncService extends ChangeNotifier {
   static const _driveScope = 'https://www.googleapis.com/auth/drive.file';
   static const _folderName = 'inklus_kataza';
   static const _notebookLmFolderName = 'NotebookLM';
+  static const _geminiFolderName = 'Gemini';
+  static const _geminiNotebooksFolderName = 'Notebooks';
+  static const _geminiTopicsFolderName = 'Topics';
   static const _manifestFileName = 'manifest.json';
   static const _folderMimeType = 'application/vnd.google-apps.folder';
   static const _inklusMimeType = 'application/x-inklus';
@@ -671,6 +675,63 @@ class DriveSyncService extends ChangeNotifier {
     return _folderIds[cacheKey] = created.id!;
   }
 
+  /// Subcarpeta `<Root>/Gemini` para los índices progresivos L0/L1.
+  Future<String> _ensureGeminiFolder(
+    drive.DriveApi api,
+    String rootId,
+  ) async {
+    const cacheKey = 'folder:gemini';
+    final cached = _folderIds[cacheKey];
+    if (cached != null) return cached;
+    final found = await api.files.list(
+      q: "'$rootId' in parents and mimeType = '$_folderMimeType' and "
+          "appProperties has { key='folderKind' and value='gemini' } "
+          "and trashed = false",
+      $fields: 'files(id,name)',
+    );
+    final hit = (found.files ?? const <drive.File>[]).firstOrNull;
+    if (hit?.id != null) {
+      return _folderIds[cacheKey] = hit!.id!;
+    }
+    final created = await api.files.create(drive.File(
+      name: _geminiFolderName,
+      mimeType: _folderMimeType,
+      parents: [rootId],
+      appProperties: {'folderKind': 'gemini'},
+    ));
+    return _folderIds[cacheKey] = created.id!;
+  }
+
+  /// Subcarpeta dentro de `<Root>/Gemini/` (`Notebooks/` o `Topics/`),
+  /// identificada por `appProperties.folderKind` para resistir renombrados.
+  Future<String> _ensureGeminiSubfolder(
+    drive.DriveApi api,
+    String geminiId,
+    String folderKind,
+    String folderName,
+  ) async {
+    final cacheKey = 'folder:$folderKind';
+    final cached = _folderIds[cacheKey];
+    if (cached != null) return cached;
+    final found = await api.files.list(
+      q: "'$geminiId' in parents and mimeType = '$_folderMimeType' and "
+          "appProperties has { key='folderKind' and value='${_escapeQuery(folderKind)}' } "
+          "and trashed = false",
+      $fields: 'files(id,name)',
+    );
+    final hit = (found.files ?? const <drive.File>[]).firstOrNull;
+    if (hit?.id != null) {
+      return _folderIds[cacheKey] = hit!.id!;
+    }
+    final created = await api.files.create(drive.File(
+      name: folderName,
+      mimeType: _folderMimeType,
+      parents: [geminiId],
+      appProperties: {'folderKind': folderKind},
+    ));
+    return _folderIds[cacheKey] = created.id!;
+  }
+
   /// Crea o actualiza un archivo espejo preservando su `fileId`.
   Future<String?> _upsertMirrorFile(
     drive.DriveApi api, {
@@ -1164,6 +1225,92 @@ class DriveSyncService extends ChangeNotifier {
     } catch (e) {
       debugPrint('DriveSyncService: readable mirror sync failed: $e');
     }
+  }
+
+  /// Sincroniza la jerarquía de espejos Gemini (`Gemini/00_INDEX`,
+  /// `Gemini/Notebooks/`, `Gemini/Topics/`) de forma idempotente vía
+  /// `appProperties`. Devuelve el número de archivos creados o actualizados.
+  Future<int> syncGeminiMirror({
+    required List<GeminiMirrorArtifact> artifacts,
+    bool promptForConsent = false,
+  }) async {
+    if (!isSignedIn || artifacts.isEmpty) return 0;
+    final token =
+        promptForConsent ? await _interactiveToken() : await _silentToken();
+    if (token == null) return 0;
+
+    final client = _authClient(token);
+    try {
+      return await syncGeminiMirrorWithClient(client, artifacts: artifacts);
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Ejecuta [syncGeminiMirror] contra un [http.Client] inyectado (para tests).
+  @visibleForTesting
+  Future<int> syncGeminiMirrorWithClient(
+    http.Client client, {
+    required List<GeminiMirrorArtifact> artifacts,
+  }) =>
+      _serialized(
+        () => _syncGeminiMirrorWithClientImpl(client, artifacts: artifacts),
+      );
+
+  Future<int> _syncGeminiMirrorWithClientImpl(
+    http.Client client, {
+    required List<GeminiMirrorArtifact> artifacts,
+  }) async {
+    if (artifacts.isEmpty) return 0;
+
+    final api = drive.DriveApi(client);
+    final rootId = await _ensureFolder(api);
+    final geminiId = await _ensureGeminiFolder(api, rootId);
+
+    String? notebooksFolderId;
+    String? topicsFolderId;
+    var syncedCount = 0;
+
+    for (final artifact in artifacts) {
+      final String parentId;
+      switch (artifact.folder) {
+        case GeminiDriveFolder.root:
+          parentId = geminiId;
+        case GeminiDriveFolder.notebooks:
+          notebooksFolderId ??= await _ensureGeminiSubfolder(
+            api,
+            geminiId,
+            'gemini_notebooks',
+            _geminiNotebooksFolderName,
+          );
+          parentId = notebooksFolderId;
+        case GeminiDriveFolder.topics:
+          topicsFolderId ??= await _ensureGeminiSubfolder(
+            api,
+            geminiId,
+            'gemini_topics',
+            _geminiTopicsFolderName,
+          );
+          parentId = topicsFolderId;
+      }
+
+      final isGoogleDoc = artifact.file.targetDriveMimeType ==
+          NotebookLmMirrorBuilder.googleDocMimeType;
+      final fileId = await _upsertMirrorFile(
+        api,
+        parentId: parentId,
+        query: "appProperties has { key='mirrorKind' and value='${_escapeQuery(artifact.mirrorKind)}' } "
+            "and appProperties has { key='geminiKey' and value='${_escapeQuery(artifact.geminiKey)}' } "
+            "and trashed = false",
+        mirror: artifact.file,
+        includeMimeTypeOnUpdate: !isGoogleDoc,
+      );
+      if (fileId != null) {
+        syncedCount++;
+      }
+    }
+
+    return syncedCount;
   }
 
   /// Descarga un Note desde Drive (last-write-wins).

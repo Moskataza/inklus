@@ -12,12 +12,15 @@ import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../logic/canvas_controller.dart';
+import '../logic/ink_segmentation.dart';
 import '../models/note.dart';
 import '../models/id.dart';
 import '../models/image_item.dart';
 import '../models/stroke.dart';
 import '../services/drive_sync_service.dart';
 import '../services/export_service.dart';
+import '../services/gemini_index_store.dart';
+import '../services/gemini_mirror_service.dart';
 import '../services/notebooklm_mirror.dart';
 import '../services/ocr_service.dart';
 import '../services/pdf_import_service.dart';
@@ -311,7 +314,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!_syncService.isSignedIn) return;
     final metas = await _storage.loadIndex();
     final meta = metas.where((m) => m.id == widget.notebookId).firstOrNull;
-    if (!promptForConsent && (meta == null || !meta.isSyncEnabled)) return;
+    if (!promptForConsent && (meta == null || !meta.isSyncEnabled)) {
+      unawaited(
+        GeminiMirrorService.syncLightIndexToDrive(
+          storage: _storage,
+          search: _search,
+          store: GeminiIndexStore.instance,
+          driveSync: _syncService,
+        ).catchError((Object e) {
+          debugPrint('HomeScreen: sync índice Gemini falló: $e');
+          return 0;
+        }),
+      );
+      return;
+    }
 
     final note = _controller.note;
     final effectiveMeta = meta ??
@@ -348,11 +364,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 page,
                 sheetSize: page.template.sheetSize,
               );
+              final inkHash = SearchService.inkFingerprint(page);
               await _search.setHandwriting(
                 note.id,
                 page.id,
                 res.text,
-                inkHash: SearchService.inkFingerprint(page),
+                inkHash: inkHash,
+              );
+              final headings = <String>[];
+              final highlightedLines = <String>[];
+              for (final b in res.blocks) {
+                final text = b.text.trim();
+                if (text.isEmpty) continue;
+                if (b.emphasis.contains(InkEmphasisKind.heading)) {
+                  headings.add(text);
+                }
+                if (b.emphasis.contains(InkEmphasisKind.highlighted) ||
+                    b.emphasis.contains(InkEmphasisKind.accented) ||
+                    b.emphasis.contains(InkEmphasisKind.boxed)) {
+                  highlightedLines.add(text);
+                }
+              }
+              await GeminiIndexStore.instance.savePageMeta(
+                GeminiPageMeta(
+                  noteId: note.id,
+                  pageId: page.id,
+                  headings: headings,
+                  highlightedLines: highlightedLines,
+                  hasDiagram: res.hasDiagram,
+                  inkHash: inkHash.toRadixString(16),
+                ),
               );
             } catch (e) {
               debugPrint('HomeScreen: OCR página ${page.id} falló: $e');
@@ -393,6 +434,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         promptForConsent: promptForConsent,
       );
       _lastSyncedNoteTags[note.id] = List<String>.from(note.tags);
+      unawaited(
+        GeminiMirrorService.syncLightIndexToDrive(
+          storage: _storage,
+          search: _search,
+          store: GeminiIndexStore.instance,
+          driveSync: _syncService,
+        ).catchError((Object e) {
+          debugPrint('HomeScreen: sync índice Gemini falló: $e');
+          return 0;
+        }),
+      );
     }
 
     if (awaitUpload) {

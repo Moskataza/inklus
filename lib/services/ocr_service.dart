@@ -10,6 +10,7 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 import 'package:path_provider/path_provider.dart';
 
 import '../constants.dart';
+import '../logic/ink_segmentation.dart';
 import '../models/page.dart';
 import '../models/stroke.dart';
 import 'export_service.dart';
@@ -24,9 +25,36 @@ class OcrResult {
   /// en coordenadas de imagen (px, no mundo).
   final List<OcrBlock> blocks;
 
-  const OcrResult({required this.text, required this.blocks});
+  /// `true` si la página contiene diagramas, formas geométricas o imágenes.
+  final bool hasDiagram;
+
+  const OcrResult({
+    required this.text,
+    required this.blocks,
+    this.hasDiagram = false,
+  });
 
   bool get isEmpty => text.isEmpty;
+
+  /// Texto estructurado con marcas de énfasis visual por línea
+  /// (encabezados, resaltado, acento de color, recuadro).
+  String get formattedStructuredText {
+    if (blocks.isEmpty) return text;
+    final lines = <String>[];
+    for (final b in blocks) {
+      final t = b.text.trim();
+      if (t.isEmpty) continue;
+      final prefix = b.emphasis.contains(InkEmphasisKind.heading) ? '# ' : '';
+      final tags = <String>[
+        if (b.emphasis.contains(InkEmphasisKind.highlighted)) 'highlighted',
+        if (b.emphasis.contains(InkEmphasisKind.accented)) 'accented',
+        if (b.emphasis.contains(InkEmphasisKind.boxed)) 'boxed',
+      ];
+      final suffix = tags.isEmpty ? '' : ' [${tags.join(', ')}]';
+      lines.add('$prefix$t$suffix');
+    }
+    return lines.join('\n');
+  }
 }
 
 /// Un bloque de texto reconocido con su posición aproximada.
@@ -36,6 +64,7 @@ class OcrBlock {
   final double y; // arriba (px)
   final double width;
   final double height;
+  final Set<InkEmphasisKind> emphasis;
 
   const OcrBlock({
     required this.text,
@@ -43,6 +72,7 @@ class OcrBlock {
     required this.y,
     required this.width,
     required this.height,
+    this.emphasis = const {},
   });
 }
 
@@ -199,29 +229,91 @@ class OcrService {
     }
   }
 
-  /// Reconoce texto de TODA la página usando tinta vectorial.
+  /// Reconoce texto de TODA la página usando tinta vectorial línea por línea.
   ///
-  /// Convenience method que toma una [Page] completa y extrae todos sus trazos.
+  /// Usa [InkSegmenter] para excluir resaltadores, cinta, formas y diagramas,
+  /// segmentar la escritura en líneas ordenadas y preservar pistas de énfasis
+  /// visual por cada bloque reconocido.
   static Future<OcrResult> recognizePageInk(
     Page page, {
     required ui.Size sheetSize,
     String? languageCode,
   }) async {
-    // Filtrar trazos visibles (no borrador, no herramientas especiales).
-    final inkStrokes = page.strokes
-        .where((s) =>
-            s.tool != ToolType.eraser &&
-            s.tool != ToolType.select &&
-            s.tool != ToolType.lasso &&
-            s.tool != ToolType.bucket &&
-            s.tool != ToolType.text)
-        .toList();
+    if (!isSupported) {
+      throw UnsupportedError('OCR is only available on Android and iOS.');
+    }
 
-    return recognizeStrokes(
-      inkStrokes,
-      sheetSize: sheetSize,
-      languageCode: languageCode,
+    final analysis = InkSegmenter.analyzePage(page, sheetSize: sheetSize);
+    if (analysis.lines.isEmpty) {
+      return OcrResult(
+        text: '',
+        blocks: const [],
+        hasDiagram: analysis.hasDiagram,
+      );
+    }
+
+    final lang = resolveLanguageCode(languageCode: languageCode);
+    final modelReady = await ensureInkModel(languageCode: lang);
+    if (!modelReady) {
+      final textStrokes = [
+        for (final line in analysis.lines) ...line.strokes,
+      ];
+      final fallback = await _recognizeFallback(
+        textStrokes,
+        sheetSize: sheetSize,
+      );
+      return OcrResult(
+        text: fallback.text,
+        blocks: fallback.blocks,
+        hasDiagram: analysis.hasDiagram,
+      );
+    }
+
+    final context = ink.DigitalInkRecognitionContext(
+      writingArea: ink.WritingArea(
+        width: sheetSize.width,
+        height: sheetSize.height,
+      ),
     );
+    final recognizer = ink.DigitalInkRecognizer(languageCode: lang);
+
+    try {
+      final recognizedLines = <String>[];
+      final blocks = <OcrBlock>[];
+
+      for (final line in analysis.lines) {
+        final inkStrokes = _convertToInkStrokes(line.strokes);
+        if (inkStrokes.isEmpty) continue;
+
+        final inkData = ink.Ink()..strokes = inkStrokes;
+        final candidates = await recognizer.recognize(
+          inkData,
+          context: context,
+        );
+        if (candidates.isEmpty) continue;
+
+        final lineText = candidates.first.text.trim();
+        if (lineText.isEmpty) continue;
+
+        recognizedLines.add(lineText);
+        blocks.add(OcrBlock(
+          text: lineText,
+          x: line.bounds.left,
+          y: line.bounds.top,
+          width: line.bounds.width,
+          height: line.bounds.height,
+          emphasis: line.emphasis,
+        ));
+      }
+
+      return OcrResult(
+        text: recognizedLines.join('\n'),
+        blocks: blocks,
+        hasDiagram: analysis.hasDiagram,
+      );
+    } finally {
+      unawaited(recognizer.close());
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -260,7 +352,7 @@ class OcrService {
     // 3) Ejecutar ML Kit text recognition (bitmap).
     final inputImage = InputImage.fromFilePath(file.path);
     final textRecognizer = TextRecognizer(
-      script: TextRecognitionScript.latin,
+      script: TextRecognitionScript.chinese,
     );
 
     try {
@@ -306,21 +398,11 @@ class OcrService {
     ImageService? imageService,
     String? languageCode,
   }) async {
-    // Filtrar trazos de escritura (no borradores ni herramientas especiales).
-    final inkStrokes = page.strokes
-        .where((s) =>
-            s.tool != ToolType.eraser &&
-            s.tool != ToolType.select &&
-            s.tool != ToolType.lasso &&
-            s.tool != ToolType.bucket &&
-            s.tool != ToolType.text)
-        .toList();
-
-    // Si hay trazos vectoriales, intentar reconocimiento de tinta.
-    if (inkStrokes.isNotEmpty) {
+    // Si hay trazos vectoriales, intentar reconocimiento de tinta por líneas.
+    if (page.strokes.isNotEmpty) {
       try {
-        final inkResult = await recognizeStrokes(
-          inkStrokes,
+        final inkResult = await recognizePageInk(
+          page,
           sheetSize: sheetSize,
           languageCode: languageCode,
         );
