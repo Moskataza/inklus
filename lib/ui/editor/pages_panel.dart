@@ -40,6 +40,11 @@ class _PagesPanelState extends State<PagesPanel> {
   final Map<String, ({int version, Future<Uint8List> png})> _thumbs = {};
   Timer? _refresh;
   int _seenVersion = -1;
+  int _seenPageIndex = -1;
+  int _seenPageCount = -1;
+  String? _seenPageId;
+
+  static const _thumbRefreshDelay = Duration(seconds: 3);
 
   /// Mostrar solo las páginas marcadas.
   bool _onlyBookmarked = false;
@@ -52,6 +57,10 @@ class _PagesPanelState extends State<PagesPanel> {
   @override
   void initState() {
     super.initState();
+    _seenVersion = _c.contentVersion;
+    _seenPageIndex = _c.pageIndex;
+    _seenPageCount = _c.pageCount;
+    _seenPageId = _c.page.id;
     _c.addListener(_onCanvasChanged);
   }
 
@@ -62,20 +71,35 @@ class _PagesPanelState extends State<PagesPanel> {
     super.dispose();
   }
 
-  void _onCanvasChanged() {
-    if (_c.contentVersion == _seenVersion) {
-      // Cambio de página/selección: solo repintar la lista.
-      if (mounted) setState(() {});
-      return;
-    }
-    _seenVersion = _c.contentVersion;
+  void _scheduleThumbRefresh() {
     _refresh?.cancel();
-    _refresh = Timer(const Duration(milliseconds: 900), () {
+    _refresh = Timer(_thumbRefreshDelay, () {
       if (!mounted) return;
+      if (_c.isDrawing) {
+        _scheduleThumbRefresh();
+        return;
+      }
       // Solo la página actual cambia al escribir.
       _thumbs.remove(_c.page.id);
       setState(() {});
     });
+  }
+
+  void _onCanvasChanged() {
+    final navChanged = _c.pageIndex != _seenPageIndex ||
+        _c.pageCount != _seenPageCount ||
+        _c.page.id != _seenPageId;
+    _seenPageIndex = _c.pageIndex;
+    _seenPageCount = _c.pageCount;
+    _seenPageId = _c.page.id;
+
+    if (_c.contentVersion == _seenVersion) {
+      if (navChanged && mounted) setState(() {});
+      return;
+    }
+    _seenVersion = _c.contentVersion;
+    if (navChanged && mounted) setState(() {});
+    _scheduleThumbRefresh();
   }
 
   Future<Uint8List> _render(Page page) async {

@@ -952,6 +952,7 @@ class CanvasController extends _CanvasCore
     if (_hapticEnabled && tool != ToolType.eraser) {
       HapticFeedback.selectionClick();
     }
+    final hadSelectedImage = _selectedImageId != null;
     _selectedImageId = null;
 
     // Regla: el trazo se engancha solo si EMPIEZA cerca de un borde (o del
@@ -969,6 +970,7 @@ class CanvasController extends _CanvasCore
       // Borrado en vivo: instantánea para un único deshacer al soltar.
       _eraserBefore = List.of(page.strokes);
       _eraseLive([worldPoint]);
+      notifyListeners();
     } else {
       _activePoints = [
         StrokePoint.fromOffset(constrainedPoint, _pressure(pressure)),
@@ -989,8 +991,12 @@ class CanvasController extends _CanvasCore
         dash: tool == ToolType.highlighter || tool == ToolType.tape ? null : _lineStyle,
       );
       _activeEraserPath = [];
+      if (hadSelectedImage) {
+        notifyListeners();
+      } else {
+        _notifyActiveStroke();
+      }
     }
-    notifyListeners();
   }
 
   void addStrokePoint(Offset worldPoint, double pressure) {

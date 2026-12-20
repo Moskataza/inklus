@@ -59,7 +59,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     return InklusPage(
       title: context.l10n.settingsTitle,
-      subtitle: context.l10n.settingsSubtitle(kAppVersion),
+      subtitle: context.l10n
+          .settingsSubtitle(kAppVersion)
+          .replaceFirst('Inklus ', '$kAppName '),
       maxWidth: 820,
       slivers: [
         SliverList.list(
@@ -162,7 +164,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 SettingsTile(
                   icon: Icons.edit_outlined,
-                  title: 'Inklus $kAppVersion',
+                  title: '$kAppName $kAppVersion',
                   subtitle: context.l10n.settingsAppTagline,
                 ),
                 if (UpdateService.available) ...[

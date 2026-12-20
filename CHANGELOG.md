@@ -4,6 +4,24 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/); v
 
 Cada versión se escribe en español y en inglés (sección `### English`): el workflow de release copia la sección completa a las notas de GitHub.
 
+## [3.1.3] - 2026-12-20
+
+### Corregido
+- **Versión en Configuración**: la pantalla de Configuración muestra ahora `Inklus-kataza 3.1.3` de forma consistente en el encabezado y en la sección Acerca de.
+- **Sin punto del sistema al acercar el lápiz en tablets Android**: el `MouseRegion` del lienzo establece `SystemMouseCursors.none` (`PointerIcon.TYPE_NULL` en Android) para suprimir el punto flotante nativo del stylus.
+- **Eliminación de tirones periódicos al escribir**:
+  - `CanvasController.beginStroke` notifica solo el canal del trazo activo (`activeStrokeListenable`) cuando no cambia la selección ni se usa borrador, evitando reconstruir paneles y barras al apoyar el lápiz.
+  - `PagesPanel` solo reconstruye al cambiar de página o cantidad de páginas, amplía el refresco de miniatura a 3 s de pausa y lo pospone si el lápiz está dibujando.
+  - `SearchService._save()` mueve la serialización JSON y escritura atómica a `Isolate.run`.
+
+### English
+- **Settings version label**: display `Inklus-kataza 3.1.3` consistently in the Settings subtitle and About tile.
+- **Hide Android system stylus hover dot**: set `cursor: SystemMouseCursors.none` on `DrawingCanvas`'s `MouseRegion` so Android suppresses the system stylus `PointerIcon` (`TYPE_NULL`) over the canvas.
+- **Eliminate periodic writing stutters**:
+  - `CanvasController.beginStroke` notifies only `activeStrokeListenable` for pen/ink strokes when no image selection changes, avoiding widget rebuilds on pen-down.
+  - `PagesPanel` rebuilds only on page navigation/count changes, debounces thumbnail re-rendering to 3 seconds of idle, and defers if a stroke is active.
+  - `SearchService._save()` runs `jsonEncode` and `writeAtomic` in `Isolate.run`.
+
 ## [3.1.2] - 2026-12-20
 
 ### Corregido

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 
@@ -90,13 +91,12 @@ class SearchService {
 
   Future<void> _save() async {
     try {
-      await writeAtomic(
-        await _file(),
-        jsonEncode({
-          'v': _version,
-          'notes': {for (final e in _index.entries) e.key: e.value.toJson()},
-        }),
-      );
+      final path = (await _file()).path;
+      final payload = {
+        'v': _version,
+        'notes': {for (final e in _index.entries) e.key: e.value.toJson()},
+      };
+      await Isolate.run(() => writeAtomic(File(path), jsonEncode(payload)));
     } catch (e) {
       debugPrint('SearchService._save: $e');
     }

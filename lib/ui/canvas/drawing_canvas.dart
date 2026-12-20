@@ -860,6 +860,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
             fit: StackFit.expand,
             children: [
           MouseRegion(
+          cursor: SystemMouseCursors.none,
           opaque: false,
           onExit: (_) => _hover.value = null,
           child: Listener(

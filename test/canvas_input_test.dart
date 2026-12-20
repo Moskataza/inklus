@@ -490,4 +490,31 @@ void main() {
     expect(c.contentVersion, greaterThan(before), reason: 'repinta');
     expect(c.pageIndex, 0);
   });
+
+  testWidgets('lienzo oculta cursor del sistema para no mostrar punto del lápiz', (tester) async {
+    await pumpCanvas(tester);
+    final mouseRegion = tester.widget<MouseRegion>(
+      find.descendant(
+        of: find.byType(DrawingCanvas),
+        matching: find.byType(MouseRegion),
+      ).first,
+    );
+    expect(mouseRegion.cursor, SystemMouseCursors.none);
+    await finish(tester);
+  });
+
+  test('beginStroke con pluma no dispara notifyListeners global', () {
+    var globalNotifications = 0;
+    var activeNotifications = 0;
+    c.addListener(() => globalNotifications++);
+    c.activeStrokeListenable.addListener(() => activeNotifications++);
+
+    c.beginStroke(const Offset(10, 10), 0.5, tool: ToolType.pen);
+    c.addStrokePoint(const Offset(20, 15), 0.6);
+
+    expect(globalNotifications, 0);
+    expect(activeNotifications, 2);
+    c.endStroke();
+    expect(globalNotifications, 1);
+  });
 }

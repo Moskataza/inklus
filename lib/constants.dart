@@ -18,7 +18,8 @@ import 'models/stroke.dart';
 /// Variante ligera (sin reconocimiento de escritura): `--dart-define=INKLUS_LITE=true`.
 const bool kLiteBuild = bool.fromEnvironment('INKLUS_LITE');
 
-const String kAppVersion = '3.1.2';
+const String kAppName = 'Inklus-kataza';
+const String kAppVersion = '3.1.3';
 
 /// Idioma fijo SOLO para las capturas de pantalla (`tool/screenshots`) y los
 /// tests; la app real sigue el idioma del sistema.
