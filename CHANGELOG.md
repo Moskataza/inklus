@@ -4,6 +4,20 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/); v
 
 Cada versión se escribe en español y en inglés (sección `### English`): el workflow de release copia la sección completa a las notas de GitHub.
 
+## [3.1.2] - 2026-12-20
+
+### Corregido
+- **Sincronización silenciosa de Google Drive**: se elimina el aviso `SnackBar` durante la sincronización automática en segundo plano. El estado se muestra en el icono de nube de la barra superior y los avisos solo aparecen en sincronizaciones manuales o errores.
+- **Sin punto molesto en el lápiz**: se quitan el punto flotante al acercar el lápiz y el círculo semitransparente en la punta durante el trazo para todas las herramientas de escritura. El borrador conserva su círculo de radio.
+- **Fluidez de escritura y aislamiento en Isolate**: se mueven `toJson`, `jsonEncode`, la compresión `.inklus` ZIP y las instantáneas `gzip` a `Isolate.run`. El autoguardado local pasa a 3 s de pausa sin reescribir el índice del cuaderno en cada guardado, la sincronización automática de Drive espera 30 s de inactividad y las tareas iniciales al abrir una nota se difieren hasta una pausa sin escritura.
+- **Ruta caliente de renderizado**: los puntos del trazo activo notifican a `ActiveLayerPainter` por un canal propio sin reconstruir paneles laterales ni barras, y se añaden caché incremental `ui.Picture` por página y caché LRU de `TextPainter`.
+
+### English
+- **Silent Google Drive auto-sync**: remove bottom `SnackBar` popups during background auto-sync. Sync state updates only the top-bar cloud icon, while manual sync and sync errors still display a single `SnackBar`.
+- **No distracting pen dots**: remove both the stylus hover dot and the active-stroke tip circle for all writing tools. The eraser keeps its radius circle.
+- **Smooth writing and Isolate offloading**: move `toJson`, `jsonEncode`, `.inklus` ZIP packing, and `gzip` version snapshots into `Isolate.run`. Local autosave now uses a 3-second idle debounce that cancels on pen down and defers notebook index rewrites to exit or backgrounding. Background Drive sync waits for 30 seconds of writing idle, and initial note snapshot and search indexing defer until idle.
+- **Canvas hot-path optimization**: isolate active stroke updates into `activeStrokeListenable` so pointer moves trigger zero widget rebuilds, reduce hold-to-shape timer churn, and add an incremental `CommittedPagePictureCache` plus a 64-entry `TextPainter` LRU cache.
+
 ## [3.0.0] — 2026-12-03
 
 Inklus pasa de app de escritura a **centro de estudio**: además de las páginas para el lápiz, ahora hay documentos, hojas de cálculo, libros EPUB y gráficas de funciones, cada uno con su editor. Todo es opcional: Configuración → **Módulos de estudio** apaga lo que no uses.

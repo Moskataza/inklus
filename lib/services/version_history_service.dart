@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 
@@ -84,8 +85,6 @@ class VersionHistoryService {
           DateTime.now().difference(existing.first.savedAt) < minInterval) {
         return false;
       }
-      final json = jsonEncode(note.toJson());
-      final bytes = gzip.encode(utf8.encode(json));
       final dir = await _dirFor(note.id);
       var millis = DateTime.now().millisecondsSinceEpoch;
       // Evita colisiones si se guardan dos versiones en el mismo ms.
@@ -93,7 +92,11 @@ class VersionHistoryService {
           existing.first.savedAt.millisecondsSinceEpoch >= millis) {
         millis = existing.first.savedAt.millisecondsSinceEpoch + 1;
       }
-      await writeAtomic(File('${dir.path}/$millis.json.gz'), bytes);
+      final targetPath = '${dir.path}/$millis.json.gz';
+      await Isolate.run(() async {
+        final bytes = gzip.encode(utf8.encode(jsonEncode(note.toJson())));
+        await writeAtomic(File(targetPath), bytes);
+      });
       await _prune(note.id);
       return true;
     } catch (e) {

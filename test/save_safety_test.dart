@@ -15,7 +15,12 @@ class _FlakyStorage extends StorageService {
   int saves = 0;
 
   @override
-  Future<void> saveNote(String notebookId, Note note, {bool touch = true}) async {
+  Future<void> saveNote(
+    String notebookId,
+    Note note, {
+    bool touch = true,
+    bool updateIndex = true,
+  }) async {
     if (failing) throw const FileSystemException('disco lleno');
     saves++;
   }

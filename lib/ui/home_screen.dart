@@ -206,8 +206,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _templateLibrary.init();
     _stats.load();
     _reminders.load();
-    // Índice de búsqueda: al abrir se indexa el texto actual de la nota.
-    _search.indexNote(widget.notebookId, widget.note);
     _sessionStart = DateTime.now();
     _openedAt = widget.note.updatedAt;
     _controller = CanvasController(
@@ -232,16 +230,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             duration: const Duration(milliseconds: 1500));
       }
     };
-    // El guardado local ocurre cada ~600 ms; subir a Drive con esa
-    // frecuencia es tráfico inútil. Se agrupa: como mucho una subida cada
-    // [_remoteSyncDelay], y otra al salir del editor si quedó algo pendiente.
+    // El guardado local ocurre tras 3 s de pausa; la subida a Drive espera
+    // [_remoteSyncDelay] (30 s) de inactividad sin escritura, además de
+    // dispararse al salir, cambiar de pestaña o pasar a segundo plano.
     _controller.onSaveError = (_) => _snack(_l10n.saveFailed);
+    _controller.onWritingActivity = _onWritingActivity;
     _controller.onRemoteSync = (_) async {
       _remoteSyncPending = true;
-      _remoteSyncTimer ??= Timer(_remoteSyncDelay, _runRemoteSync);
+      _remoteSyncTimer?.cancel();
+      _remoteSyncTimer = Timer(_remoteSyncDelay, _runRemoteSync);
     };
-    // Notificación de sync completado.
-    _syncService.onSyncComplete = _onSyncComplete;
     _topBarListenable = Listenable.merge([_controller, _syncService]);
     _loadSyncEnabled();
     _loadNightMode();
@@ -258,22 +256,42 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _presets.activate(_presets.activeSlot, _controller);
       _controller.bottomBarContextNotifier.addListener(_syncPresets);
     });
-    // Historial local: instantánea del estado al abrir (así siempre se puede
-    // volver a como estaba antes de esta sesión).
-    unawaited(_versions.snapshot(widget.note));
+    // Historial local e índice inicial: diferidos hasta una breve pausa sin
+    // escritura (y comprimidos en Isolate) para no bloquear el primer trazo.
+    _scheduleDeferredInitWork();
   }
 
-  static const _remoteSyncDelay = Duration(seconds: 20);
+  static const _remoteSyncDelay = Duration(seconds: 30);
+  static const _initIdleDelay = Duration(seconds: 2);
   Timer? _remoteSyncTimer;
+  Timer? _initIdleTimer;
+  bool _initWorkDone = false;
   bool _remoteSyncPending = false;
   late final Listenable _topBarListenable;
 
-  void _onSyncComplete(SyncNotice notice) {
-    if (!mounted) return;
-    _snack(switch (notice) {
-      SyncNotice.fileUploaded => _l10n.noticeFileUploaded,
-      SyncNotice.noteSynced => _l10n.edNoteSynced,
+  void _scheduleDeferredInitWork() {
+    if (_initWorkDone) return;
+    _initIdleTimer?.cancel();
+    _initIdleTimer = Timer(_initIdleDelay, () {
+      if (!mounted || _initWorkDone) return;
+      if (_controller.isDrawing) {
+        _scheduleDeferredInitWork();
+        return;
+      }
+      _initWorkDone = true;
+      unawaited(_versions.snapshot(widget.note));
+      unawaited(_search.indexNote(widget.notebookId, widget.note));
     });
+  }
+
+  void _onWritingActivity() {
+    if (_remoteSyncPending) {
+      _remoteSyncTimer?.cancel();
+      _remoteSyncTimer = Timer(_remoteSyncDelay, _runRemoteSync);
+    }
+    if (!_initWorkDone && (_initIdleTimer?.isActive ?? false)) {
+      _scheduleDeferredInitWork();
+    }
   }
 
   String _noticeText(ControllerNotice notice) => switch (notice) {
@@ -287,6 +305,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _remoteSyncTimer?.cancel();
     _remoteSyncTimer = null;
     if (!_remoteSyncPending) return;
+    if (_controller.isDrawing) {
+      _remoteSyncTimer = Timer(_remoteSyncDelay, _runRemoteSync);
+      return;
+    }
     _remoteSyncPending = false;
     if (!_syncService.isSignedIn) return;
     try {
@@ -1494,7 +1516,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// guardar ya lo que quede del debounce.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) unawaited(_controller.flush());
+    if (state != AppLifecycleState.resumed) {
+      unawaited(_controller.flush());
+      if (_remoteSyncPending) unawaited(_runRemoteSync());
+    }
   }
 
   @override
@@ -1514,10 +1539,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // Subida pendiente a Drive (se completa en segundo plano).
     if (_remoteSyncPending) unawaited(_runRemoteSync());
     _remoteSyncTimer?.cancel();
-    // El servicio es un singleton: no dejarle una referencia a este State.
-    if (_syncService.onSyncComplete == _onSyncComplete) {
-      _syncService.onSyncComplete = null;
-    }
+    _initIdleTimer?.cancel();
     _controller.bottomBarContextNotifier.removeListener(_syncPresets);
     _presets.dispose();
     // dispose() del controlador guarda lo pendiente si _goBack no lo hizo.

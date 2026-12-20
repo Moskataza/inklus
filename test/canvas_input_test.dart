@@ -361,7 +361,7 @@ void main() {
     });
   });
 
-  testWidgets('el lápiz flotando muestra el cursor y desaparece al apoyar', (tester) async {
+  testWidgets('el lápiz flotando no muestra cursor al escribir, solo en borrador', (tester) async {
     await pumpCanvas(tester);
     final painter = tester
         .widgetList<CustomPaint>(find.byType(CustomPaint))
@@ -372,8 +372,15 @@ void main() {
     final pen = await tester.createGesture(kind: PointerDeviceKind.stylus, pointer: 9);
     await pen.addPointer(location: const Offset(50, 50));
     await pen.moveTo(const Offset(80, 80));
-    expect(painter.hover.value?.pos, const Offset(80, 80));
-    await pen.down(const Offset(80, 80));
+    // En herramienta de escritura (pluma), no debe aparecer ningún punto flotante.
+    expect(painter.hover.value, isNull);
+
+    // En modo borrador sí debe aparecer el círculo de borrado y desaparecer al apoyar.
+    c.setTool(ToolType.eraser);
+    await tester.pump();
+    await pen.moveTo(const Offset(90, 90));
+    expect(painter.hover.value?.pos, const Offset(90, 90));
+    await pen.down(const Offset(90, 90));
     expect(painter.hover.value, isNull);
     await pen.up();
     await finish(tester);

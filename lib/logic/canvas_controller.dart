@@ -620,10 +620,13 @@ class CanvasController extends _CanvasCore
   // ---- Mantener para enderezar ----
   Timer? _holdTimer;
   Offset? _holdAnchor;
+  int _holdIdleTicks = 0;
   String? _heldShapeType; // figura aplicada al mantener (trazo en curso)
 
   /// Tiempo quieto al final del trazo para enderezar la figura.
   static const holdToShapeDelay = Duration(milliseconds: 900);
+  static const _holdTickInterval = Duration(milliseconds: 150);
+  static const _holdTicksRequired = 6; // 6 * 150 ms = 900 ms
 
   /// Longitud mínima (px en pantalla) para poder enderezar: la escritura
   /// pequeña con una pausa no debe convertirse en figura.
@@ -632,12 +635,26 @@ class CanvasController extends _CanvasCore
   void _trackHold(Offset worldPoint) {
     if (_shapeMode != ShapeMode.hold || _heldShapeType != null) return;
     final anchor = _holdAnchor;
-    // Movimiento real (> ~3 px en pantalla): reinicia la cuenta.
+    // Movimiento real (> ~3 px en pantalla): reinicia el contador sin
+    // cancelar ni recrear el Timer en cada evento de puntero.
     if (anchor == null || (worldPoint - anchor).distance * _scale > 3) {
       _holdAnchor = worldPoint;
-      _holdTimer?.cancel();
-      _holdTimer = Timer(holdToShapeDelay, _onHold);
+      _holdIdleTicks = 0;
+      _holdTimer ??= Timer.periodic(_holdTickInterval, (_) => _checkHold());
     }
+  }
+
+  void _checkHold() {
+    if (!_isDrawing || _heldShapeType != null) {
+      _holdTimer?.cancel();
+      _holdTimer = null;
+      return;
+    }
+    _holdIdleTicks++;
+    if (_holdIdleTicks < _holdTicksRequired) return;
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _onHold();
   }
 
   void _onHold() {
@@ -653,13 +670,14 @@ class CanvasController extends _CanvasCore
       ..addAll(shape.normalizedPoints);
     _heldShapeType = shape.type.name;
     if (_hapticEnabled) HapticFeedback.lightImpact();
-    notifyListeners();
+    _notifyActiveStroke();
   }
 
   void _resetHold() {
     _holdTimer?.cancel();
     _holdTimer = null;
     _holdAnchor = null;
+    _holdIdleTicks = 0;
     _heldShapeType = null;
   }
 
@@ -683,6 +701,7 @@ class CanvasController extends _CanvasCore
 
   void _addLaserPoint(Offset p) {
     _laserTrail.add((point: p, t: DateTime.now().millisecondsSinceEpoch));
+    _notifyActiveStroke();
     _laserTicker ??= Timer.periodic(const Duration(milliseconds: 16), (_) {
       final cutoff = DateTime.now().millisecondsSinceEpoch - laserFade.inMilliseconds;
       _laserTrail.removeWhere((e) => e.t < cutoff);
@@ -690,7 +709,7 @@ class CanvasController extends _CanvasCore
         _laserTicker?.cancel();
         _laserTicker = null;
       }
-      if (!_disposed) notifyListeners();
+      _notifyActiveStroke();
     });
   }
 
@@ -925,6 +944,10 @@ class CanvasController extends _CanvasCore
       return;
     }
     _isDrawing = true;
+    // Cancelar cualquier autoguardado pendiente al apoyar el lápiz para no
+    // interferir con el trazo en curso.
+    _saveTimer?.cancel();
+    onWritingActivity?.call();
     // Háptica sutil al empezar a escribir.
     if (_hapticEnabled && tool != ToolType.eraser) {
       HapticFeedback.selectionClick();
@@ -1003,7 +1026,7 @@ class CanvasController extends _CanvasCore
     if (_magnifierEnabled) {
       _magnifierPosition = worldPoint;
     }
-    notifyListeners();
+    _notifyActiveStroke();
   }
 
   void endStroke() {
@@ -1757,6 +1780,7 @@ class CanvasController extends _CanvasCore
   void _touch() {
     _note.updatedAt = DateTime.now();
     _dirty = true;
+    _indexDirty = true;
     _contentVersion++;
     notifyListeners();
     _scheduleSave();
@@ -1817,14 +1841,30 @@ class CanvasController extends _CanvasCore
     return null;
   }
 
+  /// Notificador exclusivo del trazo activo (60–240 Hz): repinta solo
+  /// `ActiveLayerPainter` sin reconstruir paneles ni barras durante la escritura.
+  final ValueNotifier<int> _activeStrokeRevision = ValueNotifier<int>(0);
+  Listenable get activeStrokeListenable => _activeStrokeRevision;
+
+  void _notifyActiveStroke() {
+    if (!_disposed) _activeStrokeRevision.value++;
+  }
+
   /// Hay cambios sin guardar.
   bool _dirty = false;
+  /// El índice del cuaderno necesita actualizar su `updatedAt` en el próximo flush.
+  bool _indexDirty = false;
   bool _disposed = false;
+
+  /// La UI puede escuchar actividad de escritura para posponer tareas
+  /// pesadas (sync remoto, snapshot inicial) mientras el usuario escribe.
+  VoidCallback? onWritingActivity;
 
   void _scheduleSave() {
     _saveTimer?.cancel();
     _saveTimer = Timer(kSaveDebounce, () async {
-      await saveNow();
+      if (_disposed || _isDrawing) return;
+      await saveNow(updateIndex: false);
       // Replica a la nube si la UI registró un callback (sesión iniciada).
       // La UI decide con qué frecuencia sube realmente (debounce propio).
       final sync = onRemoteSync;
@@ -1872,15 +1912,29 @@ class CanvasController extends _CanvasCore
 
   /// Guarda de inmediato si hay cambios pendientes. Seguro de llamar varias
   /// veces: si no hay cambios no escribe nada.
-  Future<void> saveNow() async {
+  Future<void> saveNow({bool updateIndex = true}) async {
     _saveTimer?.cancel();
-    if (!_dirty || _notebookId.isEmpty) return;
+    if (_notebookId.isEmpty) return;
+    if (!_dirty) {
+      if (updateIndex && _indexDirty) {
+        _indexDirty = false;
+        try {
+          await _storage.touchNotebookIndex(_notebookId);
+        } catch (e) {
+          _indexDirty = true;
+          debugPrint('CanvasController.touchNotebookIndex: $e');
+        }
+      }
+      return;
+    }
     _dirty = false;
+    if (updateIndex) _indexDirty = false;
     try {
-      await _storage.saveNote(_notebookId, _note);
+      await _storage.saveNote(_notebookId, _note, updateIndex: updateIndex);
       _saveFailing = false;
     } catch (e, st) {
       _dirty = true; // se reintentará en el siguiente guardado
+      if (updateIndex) _indexDirty = true;
       debugPrint('CanvasController.saveNow: $e');
       // Avisa una sola vez por racha de fallos (no en cada reintento).
       if (!_saveFailing) {
@@ -1912,7 +1966,8 @@ class CanvasController extends _CanvasCore
       _writeStrokeSettings(); // no perder el último ajuste al salir
     }
     // Red de seguridad: si la UI no llamó a flush(), guardar lo pendiente.
-    if (_dirty) unawaited(saveNow());
+    if (_dirty || _indexDirty) unawaited(saveNow(updateIndex: true));
+    _activeStrokeRevision.dispose();
     _toolContextNotifier.dispose();
     _bottomBarContextNotifier.dispose();
     super.dispose();

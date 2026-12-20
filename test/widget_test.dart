@@ -917,8 +917,8 @@ void main() {
       try {
         final storage = StorageService(baseDir: tmpDir);
         final controller = CanvasController(storage);
-        // El valor por defecto debe ser kSaveDebounce (600ms).
-        expect(controller.autosaveDebounce.inMilliseconds, 600);
+        // El valor por defecto debe ser kSaveDebounce (3000ms).
+        expect(controller.autosaveDebounce.inMilliseconds, 3000);
         controller.dispose();
       } finally {
         tmpDir.deleteSync(recursive: true);

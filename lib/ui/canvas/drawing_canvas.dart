@@ -30,9 +30,6 @@ final Paint _eraserCursorStrokePaint = Paint()
   ..color = const Color(0x99000000)
   ..style = PaintingStyle.stroke
   ..strokeWidth = 1.5;
-final Paint _cursorPaint = Paint()
-  ..style = PaintingStyle.stroke
-  ..strokeWidth = 1;
 final Paint _lassoPaint = Paint()
   ..color = kAccentColor
   ..style = PaintingStyle.stroke
@@ -76,6 +73,10 @@ class CanvasPainter extends CustomPainter {
 
   /// Instantánea compartida entre frames (vive en el State del lienzo).
   final ViewSnapshot? snapshot;
+
+  /// Caché de `ui.Picture` en espacio de mundo para evitar repintar todos los
+  /// trazos confirmados al levantar el lápiz.
+  final CommittedPagePictureCache? pagePictureCache;
   final double devicePixelRatio;
 
   /// Hojas vecinas apiladas (desplazamiento continuo): se pintan arriba y
@@ -97,6 +98,7 @@ class CanvasPainter extends CustomPainter {
     this.isDark = false,
     this.viewGesture = false,
     this.snapshot,
+    this.pagePictureCache,
     this.devicePixelRatio = 1,
     this.neighbors = const [],
   });
@@ -204,17 +206,37 @@ class CanvasPainter extends CustomPainter {
       desk = false;
       canvas.restore();
     }
-    paintWorld(
-      canvas,
-      visibleWorldRect: visible,
-      page: page,
-      sheetSize: sheetSize,
-      imageCache: imageCache,
-      isDark: isDark,
-      viewScale: scale,
-      paintDesk: desk,
-      replayUntil: replayUntil,
-    );
+    final cache = pagePictureCache;
+    if (cache != null &&
+        cache.canCache(page: page, replayUntil: replayUntil, isDark: isDark)) {
+      if (desk) {
+        final bg = isDark ? kDeskColorDark : kDeskColorLight;
+        canvas.drawRect(visible, Paint()..color = bg);
+      }
+      final picture = cache.obtain(
+        page: page,
+        contentVersion: contentVersion,
+        sheetSize: sheetSize,
+        imageCache: imageCache,
+        imageCacheVersion: imageCacheVersion,
+        isDark: isDark,
+        viewScale: scale,
+      );
+      canvas.drawPicture(picture);
+    } else {
+      cache?.clear();
+      paintWorld(
+        canvas,
+        visibleWorldRect: visible,
+        page: page,
+        sheetSize: sheetSize,
+        imageCache: imageCache,
+        isDark: isDark,
+        viewScale: scale,
+        paintDesk: desk,
+        replayUntil: replayUntil,
+      );
+    }
     canvas.restore();
   }
 
@@ -282,46 +304,158 @@ class ViewSnapshot {
   }
 }
 
+/// Caché incremental de `ui.Picture` en espacio de mundo para hojas finitas.
+///
+/// Evita repintar todos los trazos confirmados de la página al levantar el
+/// lápiz: cuando se añade un único trazo nuevo, se compone en O(1) sobre el
+/// `ui.Picture` anterior (aplanando cada 32 trazos para no anidar en exceso).
+class CommittedPagePictureCache {
+  static const int _maxIncrementalDepth = 32;
+
+  ui.Picture? _picture;
+  Page? _page;
+  int _contentVersion = -1;
+  int _baseKey = 0;
+  int _strokeCount = 0;
+  Stroke? _lastStroke;
+  int _depth = 0;
+
+  bool canCache({
+    required Page page,
+    required int? replayUntil,
+    required bool isDark,
+  }) =>
+      page.template.isFinite &&
+      replayUntil == null &&
+      page.layers.length == 1 &&
+      page.layers.first.visible &&
+      page.textItems.isEmpty;
+
+  ui.Picture obtain({
+    required Page page,
+    required int contentVersion,
+    required Size sheetSize,
+    required Map<String, ui.Image> imageCache,
+    required int imageCacheVersion,
+    required bool isDark,
+    required double viewScale,
+  }) {
+    final scaleBucket = (viewScale * 20).round();
+    final baseKey = Object.hash(
+      page,
+      page.template,
+      page.images.length,
+      imageCacheVersion,
+      sheetSize,
+      isDark,
+      scaleBucket,
+    );
+
+    if (_picture != null &&
+        _page == page &&
+        _baseKey == baseKey &&
+        _contentVersion == contentVersion) {
+      return _picture!;
+    }
+
+    final strokes = page.strokes;
+    final canAppendOne = _picture != null &&
+        _page == page &&
+        _baseKey == baseKey &&
+        _depth < _maxIncrementalDepth &&
+        strokes.length == _strokeCount + 1 &&
+        (_strokeCount == 0 || identical(strokes[_strokeCount - 1], _lastStroke));
+
+    final sheetRect = Rect.fromCenter(
+      center: Offset.zero,
+      width: sheetSize.width,
+      height: sheetSize.height,
+    );
+
+    if (canAppendOne) {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawPicture(_picture!);
+      canvas.save();
+      canvas.clipRect(sheetRect);
+      paintStroke(canvas, strokes.last);
+      canvas.restore();
+      final next = recorder.endRecording();
+      _picture?.dispose();
+      _picture = next;
+      _contentVersion = contentVersion;
+      _strokeCount = strokes.length;
+      _lastStroke = strokes.last;
+      _depth++;
+      return next;
+    }
+
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    paintWorld(
+      canvas,
+      visibleWorldRect: sheetRect.inflate(64),
+      page: page,
+      sheetSize: sheetSize,
+      imageCache: imageCache,
+      isDark: isDark,
+      viewScale: viewScale,
+      paintDesk: false,
+    );
+    final next = recorder.endRecording();
+    _picture?.dispose();
+    _picture = next;
+    _page = page;
+    _contentVersion = contentVersion;
+    _baseKey = baseKey;
+    _strokeCount = strokes.length;
+    _lastStroke = strokes.isEmpty ? null : strokes.last;
+    _depth = 0;
+    return next;
+  }
+
+  void clear() {
+    _picture?.dispose();
+    _picture = null;
+    _page = null;
+    _contentVersion = -1;
+    _baseKey = 0;
+    _strokeCount = 0;
+    _lastStroke = null;
+    _depth = 0;
+  }
+}
+
 /// ---------------------------------------------------------------------------
 /// CAPA ACTIVA
 ///
 /// Pinta el trazo en progreso, el cursor del borrador y la selección de
 /// imágenes. Se repinta en cada frame sin invalidar la capa confirmada.
 /// ---------------------------------------------------------------------------
-/// Cursor del lápiz flotando: círculo del grosor de la pluma (o del
-/// borrador) bajo la punta, antes de tocar. Capa propia: no repinta el lienzo.
+/// Cursor del borrador flotando: círculo del radio de borrado bajo la punta.
+/// Las herramientas de escritura no pintan cursor flotante para no estorbar.
 class HoverCursorPainter extends CustomPainter {
   HoverCursorPainter(this.hover, this.controller) : super(repaint: hover);
 
   final ValueNotifier<({Offset pos, bool eraser})?> hover;
   final CanvasController controller;
 
-  static const _inkTools = {
-    ToolType.pen, ToolType.pencil, ToolType.highlighter, ToolType.calligraphy,
-    ToolType.brush, ToolType.marker, ToolType.spray, ToolType.eraser, ToolType.tape,
-  };
-
   @override
   void paint(Canvas canvas, Size size) {
     final h = hover.value;
     if (h == null) return;
     final eraser = h.eraser || controller.tool == ToolType.eraser;
-    if (!eraser && !_inkTools.contains(controller.tool)) return;
-    final r = max(2.0, (eraser ? controller.eraserRadius : controller.toolSize / 2) * controller.scale);
+    if (!eraser) return;
+    final r = max(2.0, controller.eraserRadius * controller.scale);
     final ring = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.5
-      ..color = eraser ? const Color(0x99000000) : controller.color.withValues(alpha: 0.8);
-    if (!eraser) {
-      canvas.drawCircle(h.pos, r, Paint()..color = controller.color.withValues(alpha: 0.25));
-    }
+      ..color = const Color(0x99000000);
     canvas.drawCircle(h.pos, r, ring);
-    if (eraser) {
-      canvas.drawCircle(h.pos, r + 1.5, Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1
-        ..color = const Color(0x99FFFFFF));
-    }
+    canvas.drawCircle(h.pos, r + 1.5, Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1
+      ..color = const Color(0x99FFFFFF));
   }
 
   @override
@@ -332,7 +466,11 @@ class ActiveLayerPainter extends CustomPainter {
   final CanvasController controller;
   final Map<String, ui.Image> imageCache;
 
-  ActiveLayerPainter({required this.controller, required this.imageCache});
+  ActiveLayerPainter({
+    required this.controller,
+    required this.imageCache,
+    super.repaint,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -510,18 +648,13 @@ class ActiveLayerPainter extends CustomPainter {
       final radius = controller.eraserRadius * scale;
       canvas.drawCircle(screen, radius, _eraserCursorFillPaint);
       canvas.drawCircle(screen, radius, _eraserCursorStrokePaint);
-    } else if (active != null && active.points.isNotEmpty) {
-      // Pequeño cursor que muestra el grosor actual de la punta.
-      final last = active.points.last.offset;
-      final screen = last * scale + translate;
-      final r = (active.size * scale) / 2;
-      _cursorPaint.color = active.color.withValues(alpha: 0.25);
-      canvas.drawCircle(screen, r, _cursorPaint);
     }
   }
 
   @override
-  bool shouldRepaint(ActiveLayerPainter oldDelegate) => true;
+  bool shouldRepaint(ActiveLayerPainter oldDelegate) =>
+      oldDelegate.controller != controller ||
+      oldDelegate.imageCache != imageCache;
 
   static final Paint _laserGlow = Paint()
     ..style = PaintingStyle.stroke
@@ -604,11 +737,38 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   /// Instantánea de la capa confirmada durante el pan/zoom.
   final ViewSnapshot _viewSnapshot = ViewSnapshot();
 
+  /// Caché incremental de `ui.Picture` para la página actual durante escritura.
+  final CommittedPagePictureCache _pagePictureCache = CommittedPagePictureCache();
+
+  late Listenable _activeLayerRepaint;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeLayerRepaint = Listenable.merge([
+      widget.controller,
+      widget.controller.activeStrokeListenable,
+    ]);
+  }
+
+  @override
+  void didUpdateWidget(DrawingCanvas oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      _activeLayerRepaint = Listenable.merge([
+        widget.controller,
+        widget.controller.activeStrokeListenable,
+      ]);
+      _pagePictureCache.clear();
+    }
+  }
+
   @override
   void dispose() {
     _viewGesture.dispose();
     _hover.dispose();
     _viewSnapshot.clear();
+    _pagePictureCache.clear();
     super.dispose();
   }
 
@@ -731,6 +891,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                           painter: CanvasPainter(
                             viewGesture: _viewGesture.value,
                             snapshot: _viewSnapshot,
+                            pagePictureCache: _pagePictureCache,
                             devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
                             neighbors: widget.controller.stackedNeighbors,
                             page: widget.controller.page,
@@ -748,14 +909,14 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                     ),
                   )),
                   // Capa activa (trazo en curso, cursor, selección).
-                  _nightFilter(ListenableBuilder(
-                    listenable: widget.controller,
-                    builder: (context, _) => CustomPaint(
-                      size: Size.infinite,
-                      painter: ActiveLayerPainter(
-                        controller: widget.controller,
-                        imageCache: widget.imageService.cache,
-                      ),
+                  // Escucha directamente a través de `repaint` sin reconstruir
+                  // widgets en cada movimiento del lápiz (60–240 Hz).
+                  _nightFilter(CustomPaint(
+                    size: Size.infinite,
+                    painter: ActiveLayerPainter(
+                      controller: widget.controller,
+                      imageCache: widget.imageService.cache,
+                      repaint: _activeLayerRepaint,
                     ),
                   )),
                 ],
@@ -819,7 +980,11 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     _palm.stylusHoverEvent();
     final eraser = event.kind == PointerDeviceKind.invertedStylus ||
         (event.buttons & (kPrimaryStylusButton | kSecondaryStylusButton)) != 0;
-    _hover.value = (pos: event.localPosition, eraser: eraser);
+    if (eraser || widget.controller.tool == ToolType.eraser) {
+      _hover.value = (pos: event.localPosition, eraser: eraser);
+    } else if (_hover.value != null) {
+      _hover.value = null;
+    }
   }
 
   // Escritorio: rueda (desplaza; con Ctrl hace zoom), gesto del trackpad y

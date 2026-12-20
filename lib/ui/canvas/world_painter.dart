@@ -537,18 +537,57 @@ void _drawArrowHead(Canvas canvas, Stroke stroke) {
   canvas.drawPath(arrowPath, _fillPaint);
 }
 
+final Map<int, TextPainter> _textPainterCache = {};
+const int _maxTextPainterCache = 64;
+
+int _textItemCacheKey(TextItem item) => Object.hash(
+      item.text,
+      item.width,
+      item.fontSize,
+      item.colorValue,
+      item.fontFamily,
+      item.align,
+      item.bold,
+      item.italic,
+      item.underline,
+      item.strike,
+      item.lineHeight,
+      Object.hashAll(item.runs.map((r) => Object.hash(
+            r.start,
+            r.end,
+            r.bold,
+            r.italic,
+            r.underline,
+            r.strike,
+            r.color,
+            r.highlight,
+            r.font,
+            r.size,
+            r.script,
+            r.underlineStyle,
+          ))),
+    );
+
 void _paintTextItem(Canvas canvas, TextItem item) {
-  final textPainter = TextPainter(
-    text: buildTextItemSpan(item, item.text, item.runs, textItemStyle(item)),
-    textAlign: textItemAlign(item),
-    textDirection: TextDirection.ltr,
-  );
-  textPainter.layout(minWidth: item.width, maxWidth: item.width);
+  final key = _textItemCacheKey(item);
+  var textPainter = _textPainterCache.remove(key);
+  if (textPainter == null) {
+    textPainter = TextPainter(
+      text: buildTextItemSpan(item, item.text, item.runs, textItemStyle(item)),
+      textAlign: textItemAlign(item),
+      textDirection: TextDirection.ltr,
+    );
+    textPainter.layout(minWidth: item.width, maxWidth: item.width);
+    if (_textPainterCache.length >= _maxTextPainterCache) {
+      final oldestKey = _textPainterCache.keys.first;
+      _textPainterCache.remove(oldestKey)?.dispose();
+    }
+  }
+  _textPainterCache[key] = textPainter;
   textPainter.paint(
     canvas,
     Offset(item.x - item.width / 2, item.y - item.height / 2),
   );
-  textPainter.dispose();
 }
 
 /// Pentagrama musical (5 líneas por grupo, infinito).

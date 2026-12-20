@@ -673,29 +673,13 @@ class StorageService {
     });
   }
 
-  /// Guarda solo un Note (sin tocar el Notebook ni el índice). Las notas
-  /// grandes se codifican en otro isolate (ver [writeJsonAtomic]).
+  /// Guarda solo un Note (sin tocar el Notebook ni el índice). Tanto
+  /// `toJson()` como `jsonEncode()` y la escritura atómica corren en otro
+  /// isolate para no bloquear el hilo de UI mientras el usuario escribe.
   Future<void> _saveNoteRaw(Directory base, Note note) async {
     final file = await _noteFile(base, note.id);
-    // toJson() aquí: instantánea coherente aunque el lienzo siga mutando la
-    // página mientras se escribe.
-    await writeJsonAtomic(
-      file,
-      note.toJson(),
-      background: _pointCount(note) > kBackgroundSavePoints,
-    );
-  }
-
-  /// Puntos de trazo de una nota (aproxima el tamaño de su JSON sin
-  /// codificarlo).
-  static int _pointCount(Note note) {
-    var n = 0;
-    for (final page in note.pages) {
-      for (final s in page.strokes) {
-        n += s.points.length;
-      }
-    }
-    return n;
+    final path = file.path;
+    await Isolate.run(() => writeAtomic(File(path), jsonEncode(note.toJson())));
   }
 
   /// Modifica solo `notebooks/<id>.json` (título, color, etiquetas o
@@ -906,14 +890,32 @@ class StorageService {
   /// Con [touch] (edición local) la nota pasa a fecha "ahora"; sin él se
   /// conserva la suya (copias restauradas de Drive: si no, parecerían más
   /// nuevas que el original y ganarían el last-write-wins).
-  Future<void> saveNote(String notebookId, Note note, {bool touch = true}) async {
+  Future<void> saveNote(
+    String notebookId,
+    Note note, {
+    bool touch = true,
+    bool updateIndex = true,
+  }) async {
     final base = await _baseDir();
     // touch() ANTES de escribir: el archivo debe llevar la fecha de este
     // guardado (last-write-wins de Drive y "Recientes" la leen de disco).
     if (touch) note.touch();
     await _saveNoteRaw(base, note);
 
+    if (!updateIndex) return;
     // Actualizar el updatedAt del Notebook en el índice
+    await _updateIndex(base, (metas) {
+      final idx = metas.indexWhere((m) => m.id == notebookId);
+      if (idx >= 0) {
+        metas[idx] = metas[idx].copyWith(updatedAt: DateTime.now());
+      }
+    });
+  }
+
+  /// Actualiza solo el `updatedAt` del cuaderno en el índice (para flushes
+  /// cuando el autoguardado ya escribió la nota sin reescribir el índice).
+  Future<void> touchNotebookIndex(String notebookId) async {
+    final base = await _baseDir();
     await _updateIndex(base, (metas) {
       final idx = metas.indexWhere((m) => m.id == notebookId);
       if (idx >= 0) {

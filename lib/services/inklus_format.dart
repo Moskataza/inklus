@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -254,34 +255,71 @@ class InklusFormat {
       tags: document.tags,
     );
 
-    final archive = Archive();
-    final formatBytes = utf8.encode(jsonEncode({'version': 1}));
-    archive.addFile(ArchiveFile(_formatEntry, formatBytes.length, formatBytes));
-    final docBytes = utf8.encode(jsonEncode(outDoc.toJson()));
-    archive.addFile(ArchiveFile(_docEntry, docBytes.length, docBytes));
+    final imageBlobs = <String, Uint8List>{};
     for (final entry in images.entries) {
-      final bytes = await entry.value;
-      archive.addFile(
-        ArchiveFile('$_imagesPrefix${entry.key}', bytes.length, bytes),
-      );
+      imageBlobs[entry.key] = await entry.value;
     }
-    if (document.flashcards.isNotEmpty) {
-      final b = utf8.encode(jsonEncode([for (final c in document.flashcards) c.toJson()]));
-      archive.addFile(ArchiveFile(_flashcardsEntry, b.length, b));
-    }
+    final flashcards = document.flashcards;
+    Map<String, Uint8List>? audioBlobs;
+    List<Map<String, dynamic>>? recordingsJson;
     if (document.recordings.isNotEmpty) {
       final audio = <String, Future<Uint8List>>{};
-      final recBytes = utf8.encode(jsonEncode(await _embedRecordings(document.recordings, audio)));
-      archive.addFile(ArchiveFile(_recordingsEntry, recBytes.length, recBytes));
-      await _addAudio(archive, audio);
+      recordingsJson = await _embedRecordings(document.recordings, audio);
+      audioBlobs = <String, Uint8List>{};
+      for (final e in audio.entries) {
+        audioBlobs[e.key] = await e.value;
+      }
     }
+    Map<String, Uint8List>? studyBlobs;
+    Map<String, dynamic>? studyJson;
     if (study != null && (!study.isInk || study.attachments.isNotEmpty)) {
       final files = <String, Future<Uint8List>>{};
-      final b = utf8.encode(jsonEncode(await _embedStudy(study, files)));
-      archive.addFile(ArchiveFile(_studyEntry, b.length, b));
-      await _addFiles(archive, files);
+      studyJson = await _embedStudy(study, files);
+      studyBlobs = <String, Uint8List>{};
+      for (final e in files.entries) {
+        studyBlobs[e.key] = await e.value;
+      }
     }
-    return ZipEncoder().encodeBytes(archive);
+
+    return Isolate.run(() {
+      final archive = Archive();
+      final formatBytes = utf8.encode(jsonEncode({'version': 1}));
+      archive.addFile(ArchiveFile(_formatEntry, formatBytes.length, formatBytes));
+      final docBytes = utf8.encode(jsonEncode(outDoc.toJson()));
+      archive.addFile(ArchiveFile(_docEntry, docBytes.length, docBytes));
+      for (final entry in imageBlobs.entries) {
+        archive.addFile(
+          ArchiveFile('$_imagesPrefix${entry.key}', entry.value.length, entry.value),
+        );
+      }
+      if (flashcards.isNotEmpty) {
+        final b = utf8.encode(jsonEncode([for (final c in flashcards) c.toJson()]));
+        archive.addFile(ArchiveFile(_flashcardsEntry, b.length, b));
+      }
+      if (recordingsJson != null) {
+        final recBytes = utf8.encode(jsonEncode(recordingsJson));
+        archive.addFile(ArchiveFile(_recordingsEntry, recBytes.length, recBytes));
+        if (audioBlobs != null) {
+          for (final e in audioBlobs.entries) {
+            archive.addFile(
+              ArchiveFile('$_audioPrefix${e.key}', e.value.length, e.value),
+            );
+          }
+        }
+      }
+      if (studyJson != null) {
+        final b = utf8.encode(jsonEncode(studyJson));
+        archive.addFile(ArchiveFile(_studyEntry, b.length, b));
+        if (studyBlobs != null) {
+          for (final e in studyBlobs.entries) {
+            archive.addFile(
+              ArchiveFile('$_filesPrefix${e.key}', e.value.length, e.value),
+            );
+          }
+        }
+      }
+      return ZipEncoder().encodeBytes(archive);
+    });
   }
 
   // -------------------------------------------------------------------------
