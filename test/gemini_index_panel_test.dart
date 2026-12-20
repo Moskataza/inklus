@@ -122,16 +122,20 @@ Widget _wrapPanel({
 
 Future<GeminiHierarchyConfig> _readPersistedConfig(
   WidgetTester tester,
-  Directory dir,
-) async {
-  for (var i = 0; i < 6; i++) {
+  Directory dir, {
+  bool Function(GeminiHierarchyConfig)? until,
+}) async {
+  final reader = GeminiIndexStore(overrideDir: dir);
+  var config = const GeminiHierarchyConfig();
+  for (var i = 0; i < 80; i++) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 25)),
     );
     await tester.pump();
+    config = (await tester.runAsync(reader.loadHierarchyConfig))!;
+    if (until == null || until(config)) return config;
   }
-  final reader = GeminiIndexStore(overrideDir: dir);
-  return (await tester.runAsync(reader.loadHierarchyConfig))!;
+  return config;
 }
 
 Future<void> _mountAndWait(
@@ -253,7 +257,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     await gesture.up();
     // Verify persisted in GeminiIndexStore.
-    final nestedConfig = await _readPersistedConfig(tester, tempDir);
+    final nestedConfig = await _readPersistedConfig(
+      tester,
+      tempDir,
+      until: (c) => c.parentByTopicId['nlp:Raft'] == 'manual:毕业设计',
+    );
     expect(nestedConfig.parentByTopicId['nlp:Raft'], 'manual:毕业设计');
     expect(find.text('1 子专题'), findsOneWidget);
 
@@ -282,7 +290,11 @@ void main() {
     await promoGesture.moveTo(tester.getCenter(rootZone));
     await tester.pump(const Duration(milliseconds: 50));
     await promoGesture.up();
-    final promotedConfig = await _readPersistedConfig(tester, tempDir);
+    final promotedConfig = await _readPersistedConfig(
+      tester,
+      tempDir,
+      until: (c) => !c.parentByTopicId.containsKey('nlp:Raft'),
+    );
     expect(promotedConfig.parentByTopicId.containsKey('nlp:Raft'), isFalse);
     expect(find.text('1 子专题'), findsNothing);
   });
@@ -306,7 +318,11 @@ void main() {
     expect(muteBtn, findsOneWidget);
 
     await tester.tap(muteBtn);
-    final mutedConfig = await _readPersistedConfig(tester, tempDir);
+    final mutedConfig = await _readPersistedConfig(
+      tester,
+      tempDir,
+      until: (c) => c.mutedTopicIds.contains('nlp:Raft'),
+    );
     expect(mutedConfig.mutedTopicIds, contains('nlp:Raft'));
     expect(find.text('已屏蔽 (1)'), findsOneWidget);
     expect(find.byKey(const Key('topic_card_nlp:Raft')), findsNothing);
@@ -314,7 +330,11 @@ void main() {
     // Restore muted topic.
     await tester.tap(find.byKey(const Key('btn_restore_muted')));
 
-    final restoredConfig = await _readPersistedConfig(tester, tempDir);
+    final restoredConfig = await _readPersistedConfig(
+      tester,
+      tempDir,
+      until: (c) => !c.mutedTopicIds.contains('nlp:Raft'),
+    );
     expect(restoredConfig.mutedTopicIds, isNot(contains('nlp:Raft')));
     expect(find.byKey(const Key('topic_card_nlp:Raft')), findsOneWidget);
   });
@@ -344,7 +364,12 @@ void main() {
     await gesture.moveTo(tester.getCenter(topicChip));
     await tester.pump(const Duration(milliseconds: 50));
     await gesture.up();
-    final config = await _readPersistedConfig(tester, tempDir);
+    final config = await _readPersistedConfig(
+      tester,
+      tempDir,
+      until: (c) =>
+          c.noteManualTopicOverrides['n-paxos']?.contains('毕业设计') ?? false,
+    );
     expect(config.noteManualTopicOverrides['n-paxos'], contains('毕业设计'));
   });
 }

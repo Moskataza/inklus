@@ -59,8 +59,13 @@ void main() {
     await c.saveNow(); // segundo fallo de la misma racha: sin aviso nuevo
     expect(avisos, 1);
     // El registro se escribe en segundo plano.
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    expect(await ErrorLog.count(), 1);
+    var logged = 0;
+    for (var i = 0; i < 80; i++) {
+      logged = await ErrorLog.count();
+      if (logged >= 1) break;
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    expect(logged, 1);
 
     storage.failing = false;
     await c.saveNow(); // lo pendiente sigue marcado: se guarda
